@@ -104,7 +104,9 @@ class LocaleConfig(StrictModel):
     convert_traditional: bool = True
 
 
-class LLMConfig(StrictModel):
+class ProviderConfig(StrictModel):
+    """Shared provider settings, without generation or recursive review policy."""
+
     provider: Literal["gemini", "minimax", "openai_compatible"] = "minimax"
     model: str = "MiniMax-M3"
     base_url: str | None = None
@@ -142,6 +144,13 @@ class LLMConfig(StrictModel):
     # 却能兜住绝大多数秒级的限流窗与网关抖动。设成 1 等于关掉传输层重试。
     transport_max_attempts: int = Field(default=4, ge=1)
 
+
+class ReviewerConfig(ProviderConfig):
+    provider: Literal["gemini", "minimax", "openai_compatible"] = "gemini"
+    model: str = "gemini-flash-latest"
+
+
+class LLMConfig(ProviderConfig):
     # 抄 script/budget.py 的 DEFAULT_TOLERANCE（那边现在反过来引用这里）。
     budget_tolerance: float = Field(default=0.12, ge=0)
     # 语义校验（script/validate.py）失败后的重试次数，**不含**首发。原来写死在
@@ -154,6 +163,12 @@ class LLMConfig(StrictModel):
     # 时长预算返工的轮数。0 = 只报 warning 不返工。每一轮都是一次完整的 LLM 调用
     # （实测 ~561 秒），所以默认只给 1 轮。
     budget_rewrite_rounds: int = Field(default=1, ge=0)
+
+    # 事实审稿开关与有界修复预算；0 = 只审稿，默认 1，最多 3 轮修复和复核。
+    factual_review_enabled: bool = True
+    factual_repair_rounds: int = Field(default=1, ge=0, le=3)
+    # None preserves the historical single-provider review path and slice bytes.
+    factual_reviewer: ReviewerConfig | None = None
 
     # 批量模式下同时在跑的 script 阶段数（每集一个 LLM 会话）。1 = 完全不预取，
     # 跟改动前逐点等价。接线方式见 pipeline.run_pipeline 的「有界预取」那一段。

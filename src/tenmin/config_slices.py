@@ -164,6 +164,8 @@ def slice_path(root: Path, stage: str, episode: int | None) -> Path:
 def slice_payload(cfg: ProjectConfig, stage: str, episode: EpisodeConfig | None) -> str:
     """序列化这个阶段读到的解析后配置，格式稳定且保留 Unicode。"""
     dumped = cfg.model_dump(mode="json", exclude={"episodes"})
+    if cfg.llm.factual_reviewer is None:
+        del dumped["llm"]["factual_reviewer"]
     data: dict[str, Any] = {}
     for entry in STAGE_FIELDS[stage]:
         if entry == EPISODE:
@@ -191,8 +193,29 @@ def write_slice(path: Path, payload: str) -> None:
     删除 .config 后重建切片同样回填 epoch 0。
     """
     existed = path.exists()
-    if atomic.write_text_if_changed(path, payload) and not existed:
-        os.utime(path, ns=(0, 0))
+    preserved = None
+    if existed and path.name.endswith(".script.json"):
+        # Only backfill newly introduced defaults, never hide an actual setting change.
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+            new = json.loads(payload)
+            defaults = {"factual_review_enabled": True, "factual_repair_rounds": 1}
+            missing = defaults.keys() - old["llm"].keys()
+            if missing and all(
+                type(new["llm"][key]) is type(defaults[key])
+                and new["llm"][key] == defaults[key] for key in missing
+            ):
+                old["llm"].update({key: defaults[key] for key in missing})
+                if old == new:
+                    stat = path.stat()
+                    preserved = (stat.st_atime_ns, stat.st_mtime_ns)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    if atomic.write_text_if_changed(path, payload):
+        if not existed:
+            os.utime(path, ns=(0, 0))
+        elif preserved is not None:
+            os.utime(path, ns=preserved)
 
 
 def write_slices(cfg: ProjectConfig, episodes: Sequence[EpisodeConfig]) -> None:

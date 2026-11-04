@@ -248,6 +248,8 @@ def test_run_script_stage_without_api_key_fails(work, golden_srt_path, monkeypat
     path.write_text(
         path.read_text(encoding="utf-8") + "\nllm:\n  provider: gemini\n", encoding="utf-8"
     )
+    # Settings also reads .env; a developer's real credentials must not affect this test.
+    monkeypatch.chdir(work.parent)
     result = runner.invoke(app, ["run", "saijo", "--work-dir", str(work)])
     assert result.exit_code != 0
     assert "TENMIN_GEMINI_API_KEY" in out(result)

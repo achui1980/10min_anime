@@ -11,9 +11,12 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from tenmin import atomic
-from tenmin.config import LLMConfig
+from tenmin.config import ProviderConfig
 
-RoundKind = Literal["draft", "validation_retry", "budget_rewrite", "translate", "translate_repair"]
+RoundKind = Literal[
+    "draft", "validation_retry", "budget_rewrite", "translate", "translate_repair",
+    "factual_review", "factual_repair", "factual_recheck",
+]
 
 
 class UsageRecord(BaseModel):
@@ -33,7 +36,7 @@ class UsageRecord(BaseModel):
 async def track_call[T](
     sink: list[UsageRecord] | None,
     provider: Any,
-    llm: LLMConfig,
+    llm: ProviderConfig,
     kind: RoundKind,
     call: Awaitable[T],
 ) -> T:

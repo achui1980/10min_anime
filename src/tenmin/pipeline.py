@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 from collections.abc import Callable, Sequence
@@ -44,6 +45,7 @@ from tenmin.render.subtitles import check_cue_legibility, render_ass
 from tenmin.render.timeline import build_timeline, detect_voice_pauses, sentence_cues
 from tenmin.render.tts import TTSEngine, synthesize_track
 from tenmin.render.video import render_video
+from tenmin.script.factual_models import PersistedReviewReport, ReviewRun
 from tenmin.script.llm import LLMProvider, LLMSchemaError
 from tenmin.script.single import generate_script
 from tenmin.script.usage import UsageRecord, write_usage
@@ -96,6 +98,9 @@ _ARTIFACTS: dict[str, tuple[str, str]] = {
     "dialogue": ("01_dialogue", ".dialogue.json"),
     "signals": ("02_signals", ".signals.json"),
     "script": ("03_script", ".script.json"),
+    # 诊断产物，不参与 script 新鲜度；报告用正式 script 字节摘要绑定。
+    "script_review": ("03_script", ".review.json"),
+    "script_review_drafts": ("03_script", ".review-drafts.json"),
     # 只在 LLM 连续 N 轮都没输出合 schema 的 JSON 时才写：存最后一次的**原始**模型
     # 输出。刻意跟 script.json 同目录：出事时用户看的就是 03_script/，把现场放在别处
     # 只会让人找不到。它不是任何阶段的输入或输出，不参与 _is_fresh。
@@ -197,6 +202,12 @@ class Paths:
 
     def script(self, episode: int) -> Path:
         return self._artifact("script", episode)
+
+    def script_review(self, episode: int) -> Path:
+        return self._artifact("script_review", episode)
+
+    def script_review_drafts(self, episode: int) -> Path:
+        return self._artifact("script_review_drafts", episode)
 
     def script_raw(self, episode: int) -> Path:
         return self._artifact("script_raw", episode)
@@ -726,12 +737,33 @@ def _load_reports(cfg: ProjectConfig) -> list[SignalReport]:
     return reports
 
 
+def _load_matching_script_review(paths: Paths, episode: int) -> dict | None:
+    """只认与当前正式稿字节绑定的已知版本报告；缺诊断不触发模型调用。"""
+    try:
+        report_path = paths.script_review(episode)
+        script_path = paths.script(episode)
+        # FIFO 等非普通文件不能读：异常兜底挡不住永久阻塞。
+        if not report_path.is_file() or not script_path.is_file():
+            return None
+        report = PersistedReviewReport.model_validate_json(
+            report_path.read_text(encoding="utf-8"), strict=True,
+        ).model_dump(mode="json", exclude_unset=True)
+        if report["episode"] != episode:
+            return None
+        if report.get("script_sha256") != hashlib.sha256(script_path.read_bytes()).hexdigest():
+            return None
+        return report
+    except (OSError, ValueError):
+        return None
+
+
 async def run_script(
     cfg: ProjectConfig,
     provider: LLMProvider,
     episode: int,
     *,
     reporter: ProgressReporter | None = None,
+    reviewer: LLMProvider | None = None,
 ) -> tuple[Script, list[str]]:
     paths = Paths(cfg.root)
     tracks = _load_tracks(cfg)
@@ -743,9 +775,19 @@ async def run_script(
     # 这条路（它们压根没有 zh/glossary.json）。
     glossary = effective_glossary(load_glossary(paths.glossary), cfg.glossary)
     usage: list[UsageRecord] = []
+    review_runs: list[ReviewRun] = []
+    owned_reviewer = None
+    if cfg.llm.factual_review_enabled and cfg.llm.factual_reviewer is not None and reviewer is None:
+        from tenmin.config import Settings
+        from tenmin.script.llm import build_provider
+
+        reviewer = build_provider(cfg.llm.factual_reviewer, Settings())
+        owned_reviewer = reviewer
     try:
         script, warnings = await generate_script(
-            cfg, track, report, provider, reporter=reporter, glossary=glossary, usage=usage
+            cfg, track, report, provider, reporter=reporter, glossary=glossary, usage=usage,
+            review_runs=review_runs,
+            **({"reviewer": reviewer} if reviewer is not None else {}),
         )
     except ScriptValidationError as error:
         # 跟下面 LLMSchemaError 的落盘同理：pipeline 是唯一知道产物往哪写的一层。
@@ -771,8 +813,60 @@ async def run_script(
             raw_output=error.raw_output,
         ) from error
     finally:
-        write_usage(paths.script_usage(episode), episode, usage)
+        try:
+            write_usage(paths.script_usage(episode), episode, usage)
+        finally:
+            # Only the locally constructed provider is ours; injected reviewers may be shared.
+            aclose = getattr(owned_reviewer, "aclose", None)
+            if aclose is not None:
+                await aclose()
+    if len(review_runs) != 1:
+        raise RuntimeError(f"generate_script review_runs 必须恰好一份，实际 {len(review_runs)}")
+    review = review_runs[0]
     _write_json(paths.script(episode), script.model_dump_json(indent=2))
+    # 正式稿只序列化一次。读取落盘字节，连写入层的编码/换行也纳入身份。
+    metadata = {
+        "schema_version": review.schema_version,
+        "episode": episode,
+        "input_sha256": review.input_sha256,
+        "script_sha256": hashlib.sha256(paths.script(episode).read_bytes()).hexdigest(),
+        "provider": review.provider,
+        "model": review.model,
+    }
+    if review.schema_version >= 3:
+        metadata.update(
+            reviewer_provider=review.reviewer_provider, reviewer_model=review.reviewer_model,
+        )
+    draft_fields = {"before", "candidate", "final"}
+    _write_json(
+        paths.script_review_drafts(episode),
+        json.dumps({**review.model_dump(mode="json", include=draft_fields), **metadata,
+                    "rounds": [r.model_dump(mode="json", include={"number", "candidate"})
+                               for r in review.rounds]},
+                   ensure_ascii=False, indent=2),
+    )
+    # 各文件分别原子发布，不是跨文件事务；报告最后写，旧报告不能凭旧 clean 冒充新稿。
+    _write_json(
+        paths.script_review(episode),
+        json.dumps({**review.model_dump(mode="json", exclude={
+            **dict.fromkeys(draft_fields, True), "rounds": {"__all__": {"candidate"}},
+            **({"reviewer_provider": True, "reviewer_model": True}
+               if review.schema_version < 3 else {}),
+        }), **metadata},
+                   ensure_ascii=False, indent=2),
+    )
+    associated = _load_matching_script_review(paths, episode)
+    warnings = list(warnings)
+    if associated is not None:
+        report_path = paths.script_review(episode)
+        majors = sum(issue["severity"] == "major" for issue in associated["final_issues"])
+        if majors:
+            warnings.append(
+                f"E{episode:02d}：事实审稿仍有 {majors} 项未解决 major（含待看片项），"
+                f"继续交付；报告：{report_path}"
+            )
+        if associated["status"] == "review_failed":
+            warnings.append(f"E{episode:02d}：审稿未完成，继续交付；报告：{report_path}")
     # 每次跑完都写，哪怕 warnings 是空的（理由见 _ARTIFACTS["script_warnings"]）。
     # 写在 script 落盘之后：warnings 描述的是刚写下去那一份剧本，顺序反了会出现
     # 「警告文件指向一份还没落盘的剧本」这种中间态。
@@ -1463,6 +1557,7 @@ async def run_pipeline(
     correction_provider_factory: Callable[[], LLMProvider] | None = None,
     check_results: dict[int, CheckOutcome] | None = None,
     check_errors: list[Exception] | None = None,
+    reviewer: LLMProvider | None = None,
 ) -> list[str]:
     """返回本次运行累积的 warnings。
 
@@ -1683,6 +1778,7 @@ async def run_pipeline(
                         provider,
                         episode=number,
                         reporter=_EpisodeLabelledReporter(reporter, number),
+                        **({"reviewer": reviewer} if reviewer is not None else {}),
                     )
                 )
             else:

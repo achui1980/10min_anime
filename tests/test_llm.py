@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from tenmin.config import LLMConfig, Settings
 from tenmin.models import LLMScript
 from tenmin.script import llm
+from tenmin.script.factual_models import BeatPatch, ReviewResponse
 from tenmin.script.llm import (
     CONNECT_TIMEOUT_SECONDS,
     MINIMAX_BASE_URL,
@@ -862,6 +863,36 @@ async def test_minimax_complete_first_try(monkeypatch):
     assert body["messages"][0] == {"role": "system", "content": "SYS"}
     assert body["messages"][1]["role"] == "user"
     assert body["messages"][1]["content"].startswith("USR")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema", [ReviewResponse, BeatPatch])
+@pytest.mark.parametrize("provider_type", [MiniMaxProvider, OpenAICompatibleProvider])
+async def test_factual_schemas_through_compatible_provider(monkeypatch, schema, provider_type):
+    expected = schema(issues=[]) if schema is ReviewResponse else schema()
+    payload = expected.model_dump_json()
+    log = _fake_httpx(monkeypatch, [payload])
+    provider = provider_type(api_key="fake-key", model="test", base_url="https://test.invalid")
+
+    result = await provider.complete("SYS", "USR", schema)
+
+    assert result == expected
+    posts = [record for record in log if "url" in record]
+    assert len(posts) == 1
+    prompt = posts[0]["json"]["messages"][1]["content"]
+    embedded = prompt.split("```json\n", 1)[1].split("\n```", 1)[0]
+    assert json.loads(embedded) == schema.model_json_schema()
+
+
+@pytest.mark.parametrize("schema", [ReviewResponse, BeatPatch])
+def test_factual_schemas_through_gemini_sdk_conversion(schema):
+    # Exercise SDK's real conversion, not just a fake client's schema passthrough.
+    from google.genai import _transformers, types
+
+    converted = _transformers.t_schema(None, schema)
+
+    assert isinstance(converted, types.Schema)
+    assert set(converted.properties) == set(schema.model_fields)
 
 
 @pytest.mark.asyncio

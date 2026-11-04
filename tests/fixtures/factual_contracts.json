@@ -1,0 +1,31 @@
+[
+  {
+    "case": "explicit_identity_pronoun",
+    "narration": "梅同学加入学生会，她负责书记工作。",
+    "evidence": "梅同学果然是男生呢",
+    "suspect": false,
+    "response": {"issues": [{"beat_id": "B1", "excerpt": "她负责书记工作", "field": "narration", "issue_type": "identity", "severity": "major", "verdict": "contradicted", "reason": "明确男生身份与该人物代词冲突", "evidence_ids": [1], "suggestion": "将梅的代词改为他"}]},
+    "repair": "梅同学加入学生会，他负责书记工作。"
+  },
+  {
+    "case": "directly_supported_relationship",
+    "narration": "翠苓是先帝的外孙女。",
+    "evidence": "翠苓是先帝的外孙女，也是子族的后代。",
+    "suspect": false,
+    "response": {"issues": []}
+  },
+  {
+    "case": "readable_suspect_corroborated",
+    "narration": "她拿到一半学费减免，另一半靠打工补齐。",
+    "evidence": "学费减免了一半。剩下的另一半，我会打工赚到。",
+    "suspect": true,
+    "response": {"issues": []}
+  },
+  {
+    "case": "visual_impression_not_absent_event",
+    "narration": "他看上去温柔可靠。",
+    "evidence": "欢迎加入学生会。",
+    "suspect": false,
+    "response": {"issues": [{"beat_id": "B1", "excerpt": "看上去温柔可靠", "field": "narration", "issue_type": "speculation", "severity": "minor", "verdict": "needs_visual_check", "reason": "文字无法判断外观印象，需看片", "evidence_ids": [], "suggestion": "看片确认，不盲目重写"}]}
+  }
+]

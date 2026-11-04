@@ -1,4 +1,4 @@
-"""单集剧本生成。一次 LLM 调用 + 最多一次重试 + 最多一轮预算重写。"""
+"""单集剧本生成：结构重试、预算择优后执行有界事实审稿。"""
 
 from __future__ import annotations
 
@@ -26,6 +26,9 @@ from tenmin.script.budget import (
     needs_rewrite,
     rewrite_instruction,
 )
+from tenmin.script.factual_evidence import build_screen_text_block
+from tenmin.script.factual_models import ReviewRun
+from tenmin.script.factual_review import review_and_repair
 from tenmin.script.llm import LLMProvider
 from tenmin.script.prompt import load_prompt, render_prompt
 from tenmin.script.usage import RoundKind, UsageRecord, track_call
@@ -62,7 +65,7 @@ _TEMPLATE = "single_episode.md"  # 同时当 render_prompt 的模板名（只进
 # 两个空行 —— 一个字节的差异就足以让这个位置之后的缓存前缀全部失效。
 _EXAMPLE_SECTION = """## 参考范例
 
-下面是同一部番第 2 集的成品对照表，这就是质量标准。注意它的旁白语气、节点划分粒度、\
+下面是另一部作品的单集示例，只参考结构与格式。注意它的旁白语气、节点划分粒度、\
 画面描述写法、以及 ★ 标记的片段是怎么用无台词间隙的：
 
 {example}
@@ -217,6 +220,7 @@ def build_user_prompt(
         credits_block=build_credits_block(track),
         highlight_block=build_highlight_block(report),
         dialogue_block=build_dialogue_block(track),
+        screen_text_block=build_screen_text_block(track),
         example_block=build_example_section(with_example=with_example),
     )
 
@@ -322,8 +326,10 @@ async def generate_script(
     reporter: ProgressReporter | None = None,
     glossary: Mapping[str, str] | None = None,
     usage: list[UsageRecord] | None = None,
+    review_runs: list[ReviewRun] | None = None,
+    reviewer: LLMProvider | None = None,
 ) -> tuple[Script, list[str]]:
-    """生成一集的剧本：首稿 + 最多 N 次校验重试 + 最多 M 轮预算返工。
+    """生成一集的剧本：首稿、结构重试、预算返工，最后事实审稿与局部修复。
 
     N / M / 预算容差全部从 `cfg.llm` 取（validation_retries / budget_rewrite_rounds /
     budget_tolerance），原来是写死在函数体里的 1 / 1 / DEFAULT_TOLERANCE。
@@ -332,10 +338,12 @@ async def generate_script(
     首轮与返工轮共用同一份 —— 返工轮摘掉的只有 few-shot 范例，而返工改的恰好是旁白
     正文，正是最会把专有名词写飘的那一轮。
 
-    `usage` 给了就按首稿、校验重试、时长返工各记一条 LLM 调用。
+    `usage` 按实际调用记录用量；`review_runs` 收集本集唯一审稿结果，省略仍照常审稿。
     """
     reporter = reporter or NullProgressReporter()
     llm = cfg.llm
+    if llm.factual_review_enabled and llm.factual_reviewer is not None and reviewer is None:
+        raise ValueError("配置了独立事实审稿，必须传入 reviewer provider")
     rate = cfg.render.rate
     tracks = {track.episode: track}
     reports = {report.episode: report}
@@ -348,12 +356,24 @@ async def generate_script(
     # 一轮 = 一次 LLM 调用。上界用于给进度条一个确定的 total（rich 的 substep 行有
     # TimeElapsedColumn，用户就能区分「在跑」与「卡死」——一次真实调用可达 561 秒）。
     total_rounds = 1 + llm.validation_retries + llm.budget_rewrite_rounds
+    if llm.factual_review_enabled:
+        total_rounds += 1 + 2 * llm.factual_repair_rounds
     round_index = 0
 
-    async def draft(prompt: str, label: str, kind: RoundKind) -> tuple[Script, list[str]]:
+    def report_step(label: str) -> None:
         nonlocal round_index
         round_index += 1
         reporter.substep("script", round_index, total_rounds, label)
+
+    def review_step(step: str) -> None:
+        report_step({
+            "factual_review": "事实审稿",
+            "factual_repair": "事实修复",
+            "factual_recheck": "事实复核",
+        }[step])
+
+    async def draft(prompt: str, label: str, kind: RoundKind) -> tuple[Script, list[str]]:
+        report_step(label)
         llm_script = await track_call(
             usage, provider, llm, kind, provider.complete(SYSTEM_PROMPT, prompt, LLMScript)
         )
@@ -430,6 +450,16 @@ async def generate_script(
         script, stage_warnings = _pick_better(
             script, stage_warnings, candidate, candidate_warnings, llm, rate, warnings
         )
+
+    run = await review_and_repair(
+        cfg, track, report, provider, script,
+        glossary=cfg.glossary if glossary is None else glossary,
+        stage_warnings=stage_warnings, usage=usage, on_step=review_step,
+        reviewer=reviewer,
+    )
+    script, stage_warnings = run.final, run.warnings
+    if review_runs is not None:
+        review_runs.append(run)
 
     # warnings 必须跟着**被采纳的那一版**：原来首版的 validate warning（比如
     # 「clip 落在片头曲内，丢弃」）在触发返工时就已经进了列表，而那份稿子随后被丢弃，

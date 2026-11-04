@@ -112,7 +112,10 @@ def project(tmp_path: Path, golden_srt_path: Path) -> Path:
         "locale": {"convert_traditional": True},
         "episodes": [{"number": 1, "srt": "srt/E02.srt"}],
         "glossary": {},
-        "llm": {"provider": "gemini", "model": "gemini-3.6-flash"},
+        "llm": {
+            "provider": "gemini", "model": "gemini-3.6-flash",
+            "factual_review_enabled": False,
+        },
         # 这份 golden fixture 的 clip 时长是围着真实高光区间手工核对出来的，跟旁白
         # 字数完全不成比例（画面/旁白预算的 A3 早就超过 stretch_max，只是从没人看过
         # 那条 warning）。本文件测的是 v1 链路的产物接线，不是画面/旁白预算，

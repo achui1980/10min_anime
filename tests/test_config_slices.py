@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,24 @@ from tenmin.config_slices import (
     write_slices,
 )
 from tenmin.pipeline import STAGES
+
+
+def test_multiround_default_slice_bytes_preserve_current_baseline(tmp_path):
+    cfg = ProjectConfig(slug="test", show="测试")
+    payload = slice_payload(cfg, "script", None)
+    # SHA captured from actual workspace bytes before the multiround config change.
+    assert sha256(payload.encode()).hexdigest() == (
+        "b7d2eadd7af3a154f59f9188d6361ddb6ac2163285b66cc57405fc9b2f192257"
+    )
+    path = tmp_path / "E01.script.json"
+    write_slice(path, payload)
+    os.utime(path, ns=(10**18, 10**18))
+    write_slice(path, slice_payload(cfg, "script", None))
+    assert path.stat().st_mtime_ns == 10**18
+    cfg.llm.factual_repair_rounds = 3
+    write_slice(path, slice_payload(cfg, "script", None))
+    assert path.stat().st_mtime_ns > 10**18
+    assert json.loads(path.read_text())["llm"]["factual_repair_rounds"] == 3
 
 
 def _subconfig(name: str) -> type[BaseModel] | None:
@@ -193,6 +212,42 @@ def test_import_reference_changes_preserve_all_slice_bytes_and_mtimes(tmp_path):
     assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths} == before
 
 
+@pytest.mark.parametrize("change", [None, "enabled", "rounds", "model", "already_present",
+                                  "partial", "non_script", "malformed"])
+def test_only_default_factual_key_introduction_preserves_legacy_mtime(tmp_path, change):
+    cfg = _cfg(tmp_path)
+    path = slice_path(tmp_path, "script", 2)
+    payload = slice_payload(cfg, "script", cfg.episodes[0])
+    legacy = json.loads(payload)
+    del legacy["llm"]["factual_review_enabled"]
+    del legacy["llm"]["factual_repair_rounds"]
+    if change == "already_present":
+        legacy["llm"]["factual_review_enabled"] = False
+        legacy["llm"]["factual_repair_rounds"] = 1
+    if change == "partial":
+        legacy["llm"]["factual_repair_rounds"] = 1
+    if change == "non_script":
+        path = slice_path(tmp_path, "translate", 2)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("{" if change == "malformed" else json.dumps(legacy), encoding="utf-8")
+    os.utime(path, ns=(10**18, 10**18))
+    if change == "enabled":
+        cfg.llm.factual_review_enabled = False
+    elif change == "rounds":
+        cfg.llm.factual_repair_rounds = 0
+    elif change == "model":
+        cfg.llm.model = "changed-model"
+    if change in {"enabled", "rounds", "model"}:
+        payload = slice_payload(cfg, "script", cfg.episodes[0])
+    write_slice(path, payload)
+    assert (path.stat().st_mtime_ns == 10**18) is (change in {None, "partial"})
+    # Once normalized, an actual option change must invalidate, even back to defaults.
+    if change is None:
+        cfg.llm.factual_review_enabled = False
+        write_slice(path, slice_payload(cfg, "script", cfg.episodes[0]))
+        assert path.stat().st_mtime_ns != 10**18
+
+
 def test_the_episode_token_embeds_this_episodes_config(tmp_path):
     cfg = _cfg(tmp_path)
     data = json.loads(slice_payload(cfg, "ingest", cfg.episodes[0]))
@@ -228,6 +283,8 @@ def test_changing_an_excluded_knob_changes_no_slice(tmp_path, field):
         ("render.duck_db", -6.0, {"audio"}),
         ("render.fade_out_seconds", 2.0, {"audio", "render"}),
         ("llm.validation_retries", 5, {"script"}),
+        ("llm.factual_review_enabled", False, {"script"}),
+        ("llm.factual_repair_rounds", 0, {"script"}),
         ("llm.budget_tolerance", 0.2, {"script"}),
         ("llm.model", "gemini-x", {"translate", "script"}),
         ("credits.op_span_min", 30.0, {"ingest"}),

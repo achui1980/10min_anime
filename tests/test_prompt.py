@@ -55,6 +55,7 @@ def test_single_episode_prompt_declares_all_placeholders():
         "glossary_block",
         "highlight_block",
         "dialogue_block",
+        "screen_text_block",
         "example_block",
     ):
         assert f"{{{{{name}}}}}" in text, name
@@ -160,3 +161,56 @@ def test_load_prompt_cache_can_be_cleared():
 def test_load_prompt_refuses_to_escape_the_prompts_dir():
     with pytest.raises(ValueError, match="prompts"):
         load_prompt("../single.py")
+
+
+def test_no_screen_text_preserves_existing_prompt_bytes():
+    import hashlib
+
+    from tenmin.config import ProjectConfig
+    from tenmin.models import DialogueLine, DialogueTrack, SignalReport
+    from tenmin.script.single import build_user_prompt
+
+    track = DialogueTrack(episode=1, duration=100, lines=[
+        DialogueLine(idx=7, start=1, end=2, text="原始对白", raw="原始对白"),
+    ])
+    prompt = build_user_prompt(
+        ProjectConfig(show="测试", slug="test"), track,
+        SignalReport(episode=1), with_example=False,
+    )
+    # Captured baseline before screen-text support: empty-block separators must not drift.
+    assert hashlib.sha256(prompt.encode()).hexdigest() == (
+        "555d239bcdd92bd2325090faf41737341914103829716414a05bde93c5f0f91b"
+    )
+
+
+@pytest.mark.parametrize(
+    "source", ["srt", "ocr", "asr"], ids=["source-srt", "source-ocr", "source-asr"],
+)
+def test_screen_facts_are_shared_by_draft_and_followup_without_changing_anchors(source):
+    from tenmin.config import ProjectConfig
+    from tenmin.models import DialogueLine, DialogueTrack, SignalReport
+    from tenmin.script.factual_evidence import build_screen_text_block
+    from tenmin.script.single import build_user_prompt
+
+    track = DialogueTrack(episode=1, duration=100, source=source, lines=[
+        DialogueLine(idx=7, start=1, end=2, text="原始对白", raw="原始对白", merged_from=[8]),
+        DialogueLine(idx=7, start=3, end=4, text="大学三年级 20岁", raw="大学三年级 20岁",
+                     kind="screen_text", suspect=True),
+        DialogueLine(idx=9, start=5, end=6, text="普通姓名", raw="普通姓名", kind="screen_text"),
+    ])
+    cfg, report = ProjectConfig(show="测试", slug="test"), SignalReport(episode=1)
+    first = build_user_prompt(cfg, track, report)
+    followup = build_user_prompt(cfg, track, report, with_example=False)
+    block = build_screen_text_block(track)
+    assert block in first and block in followup
+    assert source.upper() in block
+    assert "识别可能出错" in block
+    assert "suspect" in block and "true" in block
+    assert '"evidence_id": 2' in block and '"idx": 7' in block
+    assert "普通姓名" not in first
+    assert "7(+8) | 1.0 - 2.0" in first
+    assert first.index("## 对白轨") < first.index(block) < first.index("## 参考范例")
+    prefix = first[:first.index("## 参考范例")]
+    assert followup.startswith(prefix)
+    assert "另一部作品的单集示例，只参考结构与格式" in first
+    assert "同一部番第 2 集" not in first

@@ -1,0 +1,14 @@
+[
+  {
+    "case": "followup_seitokai_initial_identity",
+    "provenance": "final-fix-acceptance/seitokai/returned-1.json; reduced local-contract fixture, not semantic evidence",
+    "current_narration": "国语满分、拿过文学奖，水之江梅怎么看都是优等生。可年级主任一句话，直接把她打回“无法升学”的困境。分数救不了她，于是老师把烂摊子塞给学生会：这个缺人的组织，也许正好能替她撑过难关。",
+    "issue": {"beat_id": "beat1", "excerpt": "国语满分、拿过文学奖，水之江梅怎么看都是优等生。可年级主任一句话，直接把她打回“无法升学”的困境。分数救不了她，于是老师把烂摊子塞给学生会：这个缺人的组织，也许正好能替她撑过难关。", "field": "narration", "clip_index": null, "issue_type": "identity", "severity": "minor", "verdict": "contradicted", "reason": "sanitized: explicit identity conflicts with pronouns", "evidence_ids": [386, 478, 486], "suggestion": "correct pronouns against explicit evidence"}
+  },
+  {
+    "case": "followup_niya_initial_unsupported_event",
+    "provenance": "final-fix-acceptance/niya/returned-1.json; reduced local-contract fixture, not semantic evidence",
+    "current_narration": "册子上的童年照，竟把倪亚和盖伊彻底调了个个儿：照片里的千金，是倪亚；眼前这位盖伊，才是那个被抱错的假千金。",
+    "issue": {"beat_id": "beat7", "excerpt": "册子上的童年照，竟把倪亚和盖伊彻底调了个个儿：照片里的千金，是倪亚；眼前这位盖伊，才是那个被抱错的假千金。", "field": "narration", "clip_index": null, "issue_type": "event", "severity": "major", "verdict": "unsupported", "reason": "sanitized: supplied text does not support identity-swap event", "evidence_ids": [379, 380, 381], "suggestion": "remove unsupported identity-swap claim"}
+  }
+]

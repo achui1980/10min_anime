@@ -572,6 +572,34 @@ def test_llm_config_new_defaults():
     assert cfg.budget_tolerance == pytest.approx(0.12)
 
 
+def test_factual_review_defaults():
+    cfg = LLMConfig()
+    assert cfg.factual_review_enabled is True
+    assert cfg.factual_repair_rounds == 1
+
+
+def test_load_factual_review_overrides(tmp_path):
+    path = tmp_path / "project.yaml"
+    path.write_text(
+        MINIMAL + "llm:\n  factual_review_enabled: false\n  factual_repair_rounds: 0\n",
+        encoding="utf-8",
+    )
+    cfg = load_project(path)
+    assert cfg.llm.factual_review_enabled is False
+    assert cfg.llm.factual_repair_rounds == 0
+
+
+@pytest.mark.parametrize("rounds", [-1, 4])
+def test_factual_repair_rounds_are_bounded(rounds):
+    with pytest.raises(ValidationError, match="factual_repair_rounds"):
+        LLMConfig(factual_repair_rounds=rounds)
+
+
+@pytest.mark.parametrize("rounds", [2, 3])
+def test_factual_repair_rounds_accept_multiround(rounds):
+    assert LLMConfig(factual_repair_rounds=rounds).factual_repair_rounds == rounds
+
+
 def test_llm_config_timeout_and_retry_defaults():
     """三个超时字段各管一格，两类重试分开计数。"""
     cfg = LLMConfig()

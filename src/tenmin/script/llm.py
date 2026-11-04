@@ -16,7 +16,7 @@ import aiohttp
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from tenmin.config import DEFAULT_LLM, LLMConfig, Settings
+from tenmin.config import DEFAULT_LLM, ProviderConfig, Settings
 
 MINIMAX_BASE_URL = "https://api.minimax.cn/v1"
 
@@ -145,6 +145,10 @@ class LLMResponseFormatError(LLMError, ValueError):
        ValueError（比如 provider 自己的 bug）都会被误判成「模型输出不合 schema」，
        白白触发两轮 ~35k 字符的昂贵重试，最后报一个完全指错方向的错。
     """
+
+
+class LLMConfigurationError(LLMError):
+    """Known provider configuration failure, suitable for a concise CLI diagnostic."""
 
 
 class LLMSchemaError(LLMError):
@@ -1107,7 +1111,7 @@ class MiniMaxProvider(OpenAICompatibleProvider):
         return {"thinking": {"type": self.thinking}}
 
 
-def _transport_kwargs(cfg: LLMConfig) -> dict[str, Any]:
+def _transport_kwargs(cfg: ProviderConfig) -> dict[str, Any]:
     """LLMConfig -> OpenAICompatibleProvider 的传输层参数。
 
     超时的最终映射（刻意**不**把 timeout_seconds 当成单一整体超时塞进
@@ -1130,13 +1134,13 @@ def _transport_kwargs(cfg: LLMConfig) -> dict[str, Any]:
     }
 
 
-def build_provider(cfg: LLMConfig, settings: Settings) -> LLMProvider:
+def build_provider(cfg: ProviderConfig, settings: Settings) -> LLMProvider:
     """Settings 里的 API key 是 SecretStr（防止误打进日志），
     交给各 provider 前在这里统一 get_secret_value() 取明文。
     """
     if cfg.provider == "gemini":
         if not settings.gemini_api_key:
-            raise RuntimeError(
+            raise LLMConfigurationError(
                 "缺少 Gemini API key，请设置环境变量 TENMIN_GEMINI_API_KEY"
             )
         return GeminiProvider(
@@ -1149,7 +1153,7 @@ def build_provider(cfg: LLMConfig, settings: Settings) -> LLMProvider:
         )
     if cfg.provider == "minimax":
         if not settings.minimax_api_key:
-            raise RuntimeError(
+            raise LLMConfigurationError(
                 "缺少 MiniMax API key，请设置环境变量 TENMIN_MINIMAX_API_KEY"
             )
         return MiniMaxProvider(
@@ -1161,7 +1165,7 @@ def build_provider(cfg: LLMConfig, settings: Settings) -> LLMProvider:
         )
     if cfg.provider == "openai_compatible":
         if not settings.openai_compatible_api_key:
-            raise RuntimeError(
+            raise LLMConfigurationError(
                 "缺少 API key，请设置环境变量 TENMIN_OPENAI_COMPATIBLE_API_KEY"
             )
         if not cfg.base_url:

@@ -93,6 +93,7 @@ def cfg(tmp_path):
             "slug": "saijo",
             "target_seconds": 240,
             "episodes": [{"number": 2, "srt": "e02.srt"}],
+            "llm": {"factual_review_enabled": False},
             "glossary": {"伊月": "伊月"},
         }
     )
@@ -403,6 +404,7 @@ async def test_generate_script_records_only_current_episode(track, report):
             "show": "才女的侍从",
             "slug": "saijo",
             "target_seconds": 240,
+            "llm": {"factual_review_enabled": False},
             "episodes": [{"number": n, "srt": f"e{n:02d}.srt"} for n in (1, 2, 3)],
         }
     )

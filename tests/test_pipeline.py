@@ -80,6 +80,7 @@ def project(tmp_path, golden_srt_path):
             "slug": "saijo",
             "target_seconds": 240,
             "episodes": [{"number": 2, "srt": "srt/E02.srt"}],
+            "llm": {"factual_review_enabled": False},
         }
     )
     cfg.bind_root(root)
@@ -290,6 +291,8 @@ FROZEN_LAYOUT = {
     "dialogue": "01_dialogue/E02.dialogue.json",
     "signals": "02_signals/E02.signals.json",
     "script": "03_script/E02.script.json",
+    "script_review": "03_script/E02.review.json",
+    "script_review_drafts": "03_script/E02.review-drafts.json",
     "script_raw": "03_script/E02.raw.txt",
     "script_rejected": "03_script/E02.rejected.json",
     "script_warnings": "03_script/E02.warnings.json",
@@ -713,6 +716,7 @@ async def test_comment_and_default_value_edits_in_project_yaml_rerun_nothing(
     yaml_path = root / "project.yaml"
     yaml_path.write_text(
         "show: 才女的侍从\nslug: saijo\ntarget_seconds: 240\n"
+        "llm:\n  factual_review_enabled: false\n"
         "episodes:\n- number: 2\n  srt: srt/E02.srt\n",
         encoding="utf-8",
     )
