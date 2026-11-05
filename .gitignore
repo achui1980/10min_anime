@@ -12,3 +12,4 @@ tests/fixtures/generalize/
 graphify-out/
 .worktrees/
 mask-demo/
+.superpowers/seitokai-*/

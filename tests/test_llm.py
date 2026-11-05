@@ -866,6 +866,179 @@ async def test_minimax_complete_first_try(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_openai_responses_provider_sends_strict_schema_and_parses_stream(monkeypatch):
+    events = [
+        {"type": "response.output_text.delta", "delta": '{"value":'},
+        {"type": "response.output_text.delta", "delta": "42}"},
+        {
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {
+                    "input_tokens": 11,
+                    "output_tokens": 5,
+                    "total_tokens": 16,
+                    "input_tokens_details": {"cached_tokens": 3},
+                },
+            },
+        },
+    ]
+    body = "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    )
+    log = _mock_httpx(monkeypatch, [body])
+    from tenmin.script.llm import OpenAIResponsesProvider
+
+    provider = OpenAIResponsesProvider(
+        api_key="fake-key", model="test-model", base_url="https://test.invalid/v1",
+        max_attempts=1,
+    )
+
+    result = await provider.complete("system text", "user text", Toy)
+
+    assert result == Toy(value=42)
+    request = next(record for record in log if "url" in record)
+    assert request["url"] == "https://test.invalid/v1/responses"
+    assert request["json"] == {
+        "model": "test-model",
+        "instructions": "system text",
+        "input": "user text",
+        "stream": True,
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "Toy",
+                "strict": True,
+                "schema": {**Toy.model_json_schema(), "additionalProperties": False},
+            },
+        },
+    }
+    assert provider.last_usage.prompt_tokens == 11
+    assert provider.last_usage.completion_tokens == 5
+    assert provider.last_usage.total_tokens == 16
+    assert provider.last_usage.cached_tokens == 3
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_provider_surfaces_http_error(monkeypatch):
+    from tenmin.script.llm import OpenAIResponsesProvider
+
+    log = _mock_httpx(monkeypatch, [(400, '{"error":{"message":"bad request"}}')])
+    provider = OpenAIResponsesProvider(
+        api_key="fake-key", model="test-model", base_url="https://test.invalid/v1",
+        transport_max_attempts=1,
+    )
+
+    with pytest.raises(LLMHTTPError, match="bad request"):
+        await provider.complete("SYS", "USR", Toy)
+
+    assert next(record for record in log if "url" in record)["url"] == (
+        "https://test.invalid/v1/responses"
+    )
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_provider_repairs_schema_output(monkeypatch):
+    events = [
+        {"type": "response.output_text.delta", "delta": "not json"},
+        {"type": "response.completed", "response": {"usage": {"input_tokens": 2,
+                                                                      "output_tokens": 2,
+                                                                      "total_tokens": 4}}},
+    ]
+    bad = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+    fixed_events = [
+        {"type": "response.output_text.delta", "delta": '{"value":42}'},
+        {"type": "response.completed", "response": {"usage": {"input_tokens": 3,
+                                                                      "output_tokens": 3,
+                                                                      "total_tokens": 6}}},
+    ]
+    fixed = "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in fixed_events
+    )
+    log = _mock_httpx(monkeypatch, [bad, fixed])
+    from tenmin.script.llm import OpenAIResponsesProvider
+
+    provider = OpenAIResponsesProvider(
+        api_key="fake-key", model="test-model", base_url="https://test.invalid/v1",
+        max_attempts=2, transport_max_attempts=1,
+    )
+
+    assert await provider.complete("SYS", "USR", Toy) == Toy(value=42)
+    requests = [record for record in log if "url" in record]
+    assert len(requests) == 2
+    assert requests[1]["json"]["instructions"].startswith("SYS")
+    assert "校验错误" in requests[1]["json"]["input"]
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_provider_reports_response_failed_event(monkeypatch):
+    event = {"type": "response.failed", "response": {"error": {
+        "code": "server_error", "message": "generation failed",
+    }}}
+    body = f"event: response.failed\ndata: {json.dumps(event)}\n\n"
+    _mock_httpx(monkeypatch, [body])
+    from tenmin.script.llm import OpenAIResponsesProvider
+
+    provider = OpenAIResponsesProvider(
+        api_key="fake-key", model="test-model", base_url="https://test.invalid/v1",
+        max_attempts=1, transport_max_attempts=1,
+    )
+    with pytest.raises(LLMBusinessError, match="generation failed"):
+        await provider.complete("SYS", "USR", Toy)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", [None, "response.incomplete", "response.refusal.done"])
+async def test_responses_rejects_unconfirmed_or_unusable_output(monkeypatch, ending):
+    from tenmin.script.llm import OpenAIResponsesProvider
+
+    events = [{"type": "response.output_text.delta", "delta": '{"value":42}'}]
+    if ending:
+        events.append({"type": ending, "response": {"incomplete_details": {
+            "reason": "max_output_tokens",
+        }}})
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    log = _mock_httpx(monkeypatch, [body])
+    provider = OpenAIResponsesProvider(
+        api_key="fake-key", model="test", base_url="https://test.invalid/v1",
+        max_attempts=3, transport_max_attempts=1,
+    )
+    with pytest.raises(LLMFinishReasonError):
+        await provider.complete("SYS", "USR", Toy)
+    assert len([record for record in log if "url" in record]) == 1
+
+
+@pytest.mark.asyncio
+async def test_responses_strict_schema_handles_nested_optional_defaults(monkeypatch):
+    from tenmin.script.llm import OpenAIResponsesProvider
+
+    class Nested(BaseModel):
+        note: str | None = None
+
+    class Envelope(BaseModel):
+        item: Nested
+
+    events = [
+        {"type": "response.output_text.delta", "delta": '{"item":{"note":null}}'},
+        {"type": "response.completed", "response": {}},
+    ]
+    log = _mock_httpx(monkeypatch, ["".join(
+        f"data: {json.dumps(event)}\n\n" for event in events
+    )])
+    provider = OpenAIResponsesProvider(
+        api_key="fake-key", model="test", base_url="https://test.invalid/v1",
+    )
+    assert await provider.complete("SYS", "USR", Envelope) == Envelope(item=Nested())
+    schema = next(record for record in log if "url" in record)["json"]["text"]["format"]["schema"]
+    assert schema["additionalProperties"] is False
+    nested = schema["$defs"]["Nested"]
+    assert nested["required"] == ["note"]
+    assert nested["additionalProperties"] is False
+    assert "default" not in nested["properties"]["note"]
+    assert Nested.model_json_schema()["properties"]["note"]["default"] is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("schema", [ReviewResponse, BeatPatch])
 @pytest.mark.parametrize("provider_type", [MiniMaxProvider, OpenAICompatibleProvider])
 async def test_factual_schemas_through_compatible_provider(monkeypatch, schema, provider_type):

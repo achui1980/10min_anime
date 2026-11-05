@@ -779,9 +779,9 @@ async def run_script(
     owned_reviewer = None
     if cfg.llm.factual_review_enabled and cfg.llm.factual_reviewer is not None and reviewer is None:
         from tenmin.config import Settings
-        from tenmin.script.llm import build_provider
+        from tenmin.script.llm import build_reviewer_provider
 
-        reviewer = build_provider(cfg.llm.factual_reviewer, Settings())
+        reviewer = build_reviewer_provider(cfg.llm.factual_reviewer, Settings())
         owned_reviewer = reviewer
     try:
         script, warnings = await generate_script(

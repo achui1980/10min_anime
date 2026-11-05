@@ -16,7 +16,7 @@ import aiohttp
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from tenmin.config import DEFAULT_LLM, ProviderConfig, Settings
+from tenmin.config import DEFAULT_LLM, ProviderConfig, ReviewerConfig, Settings
 
 MINIMAX_BASE_URL = "https://api.minimax.cn/v1"
 
@@ -1111,6 +1111,230 @@ class MiniMaxProvider(OpenAICompatibleProvider):
         return {"thinking": {"type": self.thinking}}
 
 
+class OpenAIResponsesProvider(OpenAICompatibleProvider):
+    """独立审稿器专用的 OpenAI Responses API adapter。
+
+    与现有 chat/completions provider 分开实现，避免改变 MiniMax 或默认 OpenAI-compatible
+    调用的请求形态。保留共同的 client 生命周期、超时、传输重试与用量接口。
+    """
+
+    @property
+    def _endpoint(self) -> str:
+        return f"{self.base_url}/responses"
+
+    @staticmethod
+    def _strict_schema(schema: type[BaseModel]) -> dict[str, Any]:
+        document = schema.model_json_schema()
+
+        def normalize(node: Any) -> None:
+            if isinstance(node, list):
+                for child in node:
+                    normalize(child)
+            elif isinstance(node, dict):
+                node.pop("default", None)
+                if node.get("type") == "object" and "properties" in node:
+                    node["additionalProperties"] = False
+                    node["required"] = list(node["properties"])
+                for child in node.values():
+                    normalize(child)
+
+        normalize(document)
+        return document
+
+    def _responses_payload(
+        self,
+        system: str,
+        user: str,
+        schema: type[BaseModel] | None,
+        repair: RepairContext | None,
+    ) -> dict[str, Any]:
+        instructions = system
+        input_text = user
+        if repair is not None:
+            instructions = (
+                f"{system}\n\n{_REPAIR_HEADER}\n"
+                f"输出必须符合以下 JSON Schema：\n{_schema_spec(schema)}"
+            )
+            input_text = (
+                f"上一次输出：\n{repair.bad_output}\n\n"
+                f"校验错误：\n{repair.error}\n\n"
+                "请只输出修正后的完整 JSON 对象，不要解释。"
+            )
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "instructions": instructions,
+            "input": input_text,
+            "stream": True,
+        }
+        if schema is not None:
+            payload["text"] = {
+                "format": {
+                    "type": "json_schema",
+                    "name": schema.__name__,
+                    "strict": True,
+                    "schema": self._strict_schema(schema),
+                }
+            }
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
+        if self.max_output_tokens is not None:
+            payload["max_output_tokens"] = self.max_output_tokens
+        return payload
+
+    @staticmethod
+    def _responses_usage(response: Any) -> dict[str, Any] | None:
+        usage = response.get("usage") if isinstance(response, dict) else None
+        if not isinstance(usage, dict):
+            return None
+        details = usage.get("input_tokens_details")
+        return {
+            "prompt_tokens": usage.get("input_tokens"),
+            "completion_tokens": usage.get("output_tokens"),
+            "total_tokens": usage.get("total_tokens"),
+            "prompt_tokens_details": details,
+        }
+
+    async def _responses_stream_once(
+        self, payload: dict[str, Any], tally: _StreamTally
+    ) -> str:
+        parts: list[str] = []
+        event_name = ""
+        completed = False
+        tally.requests += 1
+        try:
+            async with asyncio.timeout(self._total_timeout_seconds):
+                async with self._get_client().stream(
+                    "POST", self._endpoint,
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    json=payload,
+                ) as response:
+                    if response.is_error:
+                        body = (await response.aread()).decode("utf-8", "replace")
+                        raise LLMHTTPError(
+                            status_code=response.status_code,
+                            body=body,
+                            url=self._endpoint,
+                            retry_after=_parse_retry_after(response.headers.get("retry-after")),
+                        )
+                    async for line in response.aiter_lines():
+                        if line.startswith("event:"):
+                            event_name = line[len("event:"):].strip()
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[len("data:"):].strip()
+                        if not data or data == "[DONE]":
+                            continue
+                        try:
+                            event = json.loads(data)
+                        except json.JSONDecodeError:
+                            tally.malformed_lines += 1
+                            continue
+                        if not isinstance(event, dict):
+                            tally.malformed_lines += 1
+                            continue
+                        event_type = event.get("type") or event_name
+                        if event_type == "response.output_text.delta":
+                            delta = event.get("delta")
+                            if isinstance(delta, str):
+                                parts.append(delta)
+                        elif event_type == "response.completed":
+                            completed = True
+                            usage = self._responses_usage(event.get("response"))
+                            if usage is not None:
+                                tally.usages.append(usage)
+                        elif event_type in {
+                            "response.incomplete", "response.refusal.delta",
+                            "response.refusal.done",
+                        }:
+                            usage = self._responses_usage(event.get("response"))
+                            if usage is not None:
+                                tally.usages.append(usage)
+                            raise LLMFinishReasonError(
+                                f"Responses 输出不可用（{event_type}）；请检查输出额度或拒绝原因。"
+                            )
+                        elif event_type in {"response.failed", "error"}:
+                            response_body = event.get("response")
+                            response_error = (
+                                response_body.get("error")
+                                if isinstance(response_body, dict)
+                                else None
+                            )
+                            error = event.get("error") or response_error
+                            if isinstance(error, dict):
+                                raise LLMBusinessError(
+                                    code=(error.get("code") or error.get("type")
+                                          or "response_failed"),
+                                    message=str(error.get("message") or "Responses 请求失败"),
+                                )
+                            raise LLMBusinessError(
+                                code="response_failed", message="Responses 请求失败"
+                            )
+                        event_name = ""
+        except TimeoutError as exc:
+            raise LLMTransportError(
+                f"一次 LLM 请求超过了总时长上限 {self._total_timeout_seconds} 秒"
+                f"（{self._endpoint}）。"
+            ) from exc
+        if not completed:
+            raise LLMFinishReasonError("Responses 流未收到 response.completed，输出未确认完整。")
+        return "".join(parts)
+
+    async def _responses_with_retries(
+        self, payload: dict[str, Any], tally: _StreamTally
+    ) -> str:
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return await self._responses_stream_once(payload, tally)
+            except LLMHTTPError as exc:
+                retryable = exc.status_code in RETRYABLE_STATUS_CODES
+                retry_after = exc.retry_after
+                error: Exception = exc
+            except LLMBusinessError as exc:
+                retryable = exc.code in RETRYABLE_BUSINESS_CODES
+                retry_after = None
+                error = exc
+            except _RETRYABLE_TRANSPORT_ERRORS as exc:
+                retryable = True
+                retry_after = None
+                error = exc
+            if not retryable or attempt >= self.transport_max_attempts:
+                raise self._exhausted(error, attempt) from error
+            tally.transport_retries += 1
+            await _sleep(_backoff_delay(attempt, retry_after))
+
+    @overload
+    async def complete(self, system: str, user: str, schema: None = None) -> str: ...
+
+    @overload
+    async def complete[T: BaseModel](self, system: str, user: str, schema: type[T]) -> T: ...
+
+    async def complete(
+        self, system: str, user: str, schema: type[BaseModel] | None = None
+    ) -> Any:
+        tally = _StreamTally()
+        started = time.monotonic()
+        try:
+            if schema is None:
+                text = await self._responses_with_retries(
+                    self._responses_payload(system, user, None, None), tally
+                )
+                return _strip_reasoning(text)
+
+            async def send(repair: RepairContext | None) -> str:
+                payload = self._responses_payload(system, user, schema, repair)
+                return await self._responses_with_retries(payload, tally)
+
+            return await complete_with_schema_repair(
+                send, schema, max_attempts=self.max_attempts,
+                label=type(self).__name__, diagnostics=tally.summary,
+            )
+        finally:
+            self.last_usage = tally.to_usage(time.monotonic() - started)
+
+
 def _transport_kwargs(cfg: ProviderConfig) -> dict[str, Any]:
     """LLMConfig -> OpenAICompatibleProvider 的传输层参数。
 
@@ -1180,3 +1404,25 @@ def build_provider(cfg: ProviderConfig, settings: Settings) -> LLMProvider:
         )
 
     raise ValueError(f"不支持的 LLM provider：{cfg.provider}")
+
+
+def build_reviewer_provider(cfg: ReviewerConfig, settings: Settings) -> LLMProvider:
+    """构造独立审稿器；Responses 路由不暴露给主生成 provider。"""
+    if cfg.api_type == "responses":
+        if cfg.provider != "openai_compatible":
+            raise ValueError("Responses API 仅支持 openai_compatible 独立审稿器")
+        if not settings.openai_compatible_api_key:
+            raise LLMConfigurationError(
+                "缺少 API key，请设置环境变量 TENMIN_OPENAI_COMPATIBLE_API_KEY"
+            )
+        if not cfg.base_url:
+            raise ValueError(
+                "openai_compatible reviewer 必须配置 factual_reviewer.base_url"
+            )
+        return OpenAIResponsesProvider(
+            api_key=settings.openai_compatible_api_key.get_secret_value(),
+            model=cfg.model,
+            base_url=cfg.base_url,
+            **_transport_kwargs(cfg),
+        )
+    return build_provider(cfg, settings)

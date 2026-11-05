@@ -54,9 +54,46 @@ def test_reviewer_defaults_are_nonrecursive_and_absence_preserves_slice_bytes(tm
     configure(cfg)
     reviewer = cfg.llm.factual_reviewer
     assert (reviewer.provider, reviewer.model) == ("gemini", "gemini-flash-latest")
+    assert reviewer.api_type == "chat_completions"
     assert "factual_reviewer" not in type(reviewer).model_fields
     with pytest.raises(ValidationError):
         configure(cfg, factual_reviewer={})
+
+
+def test_responses_api_type_is_limited_to_openai_compatible_reviewer():
+    from tenmin.config import ReviewerConfig
+
+    reviewer = ReviewerConfig(
+        provider="openai_compatible", model="gpt-6-luna",
+        base_url="http://localhost:4141/v1", api_type="responses",
+    )
+    assert reviewer.api_type == "responses"
+    with pytest.raises(ValidationError):
+        ReviewerConfig(provider="gemini", api_type="responses")
+    with pytest.raises(ValidationError):
+        LLMConfig(provider="minimax", api_type="responses")
+
+
+def test_reviewer_provider_factory_selects_responses_without_changing_generation_factory():
+    from tenmin.config import ReviewerConfig, Settings
+    from tenmin.script.llm import (
+        MiniMaxProvider,
+        OpenAIResponsesProvider,
+        build_provider,
+        build_reviewer_provider,
+    )
+
+    reviewer_cfg = ReviewerConfig(
+        provider="openai_compatible", model="gpt-6-luna",
+        base_url="http://localhost:4141/v1", api_type="responses",
+    )
+    settings = Settings(_env_file=None, openai_compatible_api_key="placeholder")
+    reviewer = build_reviewer_provider(reviewer_cfg, settings)
+    assert isinstance(reviewer, OpenAIResponsesProvider)
+    generation = build_provider(
+        LLMConfig(), Settings(_env_file=None, minimax_api_key="placeholder")
+    )
+    assert isinstance(generation, MiniMaxProvider)
 
 
 def test_reviewer_changes_only_script_identity_and_freshness(project):

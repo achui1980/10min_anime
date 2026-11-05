@@ -148,6 +148,13 @@ class ProviderConfig(StrictModel):
 class ReviewerConfig(ProviderConfig):
     provider: Literal["gemini", "minimax", "openai_compatible"] = "gemini"
     model: str = "gemini-flash-latest"
+    api_type: Literal["chat_completions", "responses"] = "chat_completions"
+
+    @model_validator(mode="after")
+    def _responses_requires_openai_compatible(self) -> ReviewerConfig:
+        if self.api_type == "responses" and self.provider != "openai_compatible":
+            raise ValueError("Responses API 仅支持 openai_compatible 独立审稿器")
+        return self
 
 
 class LLMConfig(ProviderConfig):
