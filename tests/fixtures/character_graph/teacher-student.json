@@ -1,0 +1,42 @@
+{
+  "subject_id": 554779,
+  "nodes": [
+    {"id": 133201, "name": "陸奥こまろ", "name_cn": "陆奥驹絽", "cast_roles": [1]},
+    {"id": 160256, "name": "平塚敏深", "name_cn": "平冢敏深", "cast_roles": [2]}
+  ],
+  "records": [
+    {
+      "owner_id": 133201,
+      "kind": "relation",
+      "url": "https://next.bgm.tv/p1/characters/133201/relations",
+      "pointer": "/data/0",
+      "target_id": 160256,
+      "relation_label": "老师",
+      "text": "{\"character\":{\"id\":160256,\"name\":\"平塚敏深\",\"nameCN\":\"平冢敏深\"},\"comment\":\"\",\"ended\":false,\"raw_sha256\":\"727d2b83e77252ed3511320b28c978b3ee1e5aaa53591000c59a8fa1223f3393\",\"relation\":{\"cn\":\"老师\",\"desc\":\"\",\"id\":2012},\"spoiler\":false}"
+    },
+    {
+      "owner_id": 160256,
+      "kind": "relation",
+      "url": "https://next.bgm.tv/p1/characters/160256/relations",
+      "pointer": "/data/0",
+      "target_id": 133201,
+      "relation_label": "学生",
+      "text": "{\"character\":{\"id\":133201,\"name\":\"陸奥こまろ\",\"nameCN\":\"陆奥驹絽\"},\"comment\":\"\",\"ended\":false,\"raw_sha256\":\"8da8a7369b3ef832a99888041493a835b79f0928a358b2d95d0ed173e5bbfdb0\",\"relation\":{\"cn\":\"学生\",\"desc\":\"\",\"id\":2011},\"spoiler\":false}"
+    }
+  ],
+  "proposal": {
+    "relations": [{
+      "subject_id": 160256,
+      "predicate": "teacher_of",
+      "object_id": 133201,
+      "citations": [
+        {"source_id": "c83c824e8e5860b999791e154f03b86c0002366b4753f76de8ac4d1aed37ba46", "quote": "\"relation\":{\"cn\":\"老师\",\"desc\":\"\",\"id\":2012}"},
+        {"source_id": "00baf95da49c66dbdac6edce983d1fb4664c4c505a90ac8126e159b7efb36906", "quote": "\"relation\":{\"cn\":\"学生\",\"desc\":\"\",\"id\":2011}"}
+      ]
+    }],
+    "dispositions": [
+      {"source_id": "c83c824e8e5860b999791e154f03b86c0002366b4753f76de8ac4d1aed37ba46", "status": "used", "relation_keys": [[160256, "teacher_of", 133201]]},
+      {"source_id": "00baf95da49c66dbdac6edce983d1fb4664c4c505a90ac8126e159b7efb36906", "status": "merged", "relation_keys": [[160256, "teacher_of", 133201]]}
+    ]
+  }
+}

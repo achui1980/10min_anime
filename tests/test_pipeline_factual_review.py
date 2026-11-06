@@ -619,3 +619,65 @@ async def test_multiround_two_episode_history_and_usage_do_not_mix(project):
         assert drafts["rounds"][0]["candidate"]["episodes"] == [ep]
         assert f"第{ep}集第1轮修复" in drafts["rounds"][0]["candidate"]["beats"][0]["narration"]
         assert read_json(paths.script_usage(ep))["episode"] == ep
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["accepted", "rejected", "later_failure", "disabled"])
+async def test_schema4_publication_binds_snapshot_history_and_actual_script(
+    project, monkeypatch, mode,
+):
+    from tests.test_character_graph_review import graph_run
+
+    run, *_ = await graph_run(mode=mode)
+
+    async def generate(*args, review_runs, **kwargs):
+        review_runs.append(run)
+        return run.final, run.warnings
+
+    # Context preparation is separate; exercise the real publisher with a production
+    # review run, without adding preparation/network behavior here.
+    monkeypatch.setattr(pipeline, "generate_script", generate)
+    await pipeline.run_script(project, FakeProvider([]), 1)
+    paths = pipeline.Paths(project.root)
+    report = read_json(paths.script_review(1))
+    drafts = read_json(paths.script_review_drafts(1))
+    assert pipeline._load_matching_script_review(paths, 1) == report
+    for data in [report, drafts]:
+        assert data["schema_version"] == 4
+        assert data["character_graph_sha256"] == run.character_graph_sha256
+        assert data["character_graph_subject_id"] == 554779
+        assert data["script_sha256"] == hashlib.sha256(paths.script(1).read_bytes()).hexdigest()
+        assert "reviewer_provider" not in data and "reviewer_model" not in data
+    assert report["character_context"] == run.character_context.model_dump(mode="json")
+    paths.script(1).write_bytes(paths.script(1).read_bytes() + b"\n")
+    assert pipeline._load_matching_script_review(paths, 1) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", [False, True])
+@pytest.mark.parametrize("damage", ["empty", "mismatch", "duplicate", "extra", "order"])
+async def test_v4_loader_rejects_corrupt_dialogue_citations_with_matching_script(
+    project, history, damage,
+):
+    from tests.test_character_graph_review import (
+        corrupt_dialogue_citations,
+        dialogue_report,
+        graph_run,
+    )
+    from tests.test_factual_review_graph import write_graph_review
+
+    paths = pipeline.Paths(project.root)
+    run, *_ = await graph_run(mode="rejected")
+    _, drafts = write_graph_review(paths, run)
+    data = await dialogue_report(history=history)
+    if not history:
+        drafts.update(candidate=None, rounds=[])
+        raw = json.dumps(drafts, ensure_ascii=False)
+        pipeline._write_json(paths.script_review_drafts(1), raw)
+    data["drafts_sha256"] = hashlib.sha256(paths.script_review_drafts(1).read_bytes()).hexdigest()
+    data["script_sha256"] = hashlib.sha256(paths.script(1).read_bytes()).hexdigest()
+    pipeline._write_json(paths.script_review(1), json.dumps(data))
+    assert pipeline._load_matching_script_review(paths, 1) == data
+    corrupt_dialogue_citations(data, damage)
+    pipeline._write_json(paths.script_review(1), json.dumps(data))
+    assert pipeline._load_matching_script_review(paths, 1) is None

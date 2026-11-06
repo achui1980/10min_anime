@@ -56,6 +56,7 @@ def test_single_episode_prompt_declares_all_placeholders():
         "highlight_block",
         "dialogue_block",
         "screen_text_block",
+        "character_context_block",
         "example_block",
     ):
         assert f"{{{{{name}}}}}" in text, name

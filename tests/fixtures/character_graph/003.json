@@ -1,0 +1,25 @@
+{
+  "index": 3,
+  "url": "https://next.bgm.tv/p1/characters/133201/relations",
+  "status": 200,
+  "body": {
+    "data": [
+      {
+        "character": {"id": 160256, "name": "平塚敏深", "nameCN": "平冢敏深", "info": "性别 女"},
+        "relation": {"id": 2012, "cn": "老师", "desc": "", "viceVersaTo": 2011},
+        "spoiler": false, "ended": false, "comment": ""
+      },
+      {
+        "character": {"id": 133203, "name": "水之江梅", "nameCN": "水之江梅", "info": "性别 男 / 生日 7月17日 / 血型 AB / 身高 175cm / 体重 70.2kg"},
+        "relation": {"id": 2025, "cn": "同学", "desc": ""},
+        "spoiler": false, "ended": false, "comment": ""
+      },
+      {
+        "character": {"id": 160288, "name": "蓮間暁子", "nameCN": "莲间晓子", "info": "性别 女"},
+        "relation": {"id": 2025, "cn": "同学", "desc": ""},
+        "spoiler": false, "ended": false, "comment": ""
+      }
+    ],
+    "total": 3
+  }
+}

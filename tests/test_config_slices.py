@@ -98,6 +98,14 @@ def test_no_stage_names_an_excluded_field_explicitly():
     assert explicit & EXCLUDED == set()
 
 
+def test_character_graph_binding_keeps_all_existing_stage_slices_identical(tmp_path):
+    cfg = _cfg(tmp_path)
+    before = _payloads(cfg)
+    cfg.animeko_subject = 554779
+    assert _payloads(cfg) == before
+    assert "animeko_subject" in EXCLUDED
+
+
 def test_the_output_changing_retry_knobs_are_not_excluded():
     assert "llm.validation_retries" not in EXCLUDED
     assert "llm.budget_rewrite_rounds" not in EXCLUDED

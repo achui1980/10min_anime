@@ -1037,3 +1037,53 @@ async def test_generate_script_records_a_call_that_failed(cfg, track, report):
 async def test_generate_script_without_a_usage_sink_still_works(cfg, track, report):
     script, _ = await generate_script(cfg, track, report, FakeProvider([valid_llm_script()]))
     assert script.beats
+
+
+@pytest.mark.asyncio
+async def test_character_snapshot_survives_validation_budget_and_review_rounds(cfg, track, report):
+    import hashlib
+
+    from tenmin.character_graph.context import project_context
+    from tenmin.character_graph.models import validate_graph
+    from tenmin.script.factual_models import BeatPatch, GraphReviewResponse
+    from tests.character_graph_fakes import sample_sources, sister_proposal
+    from tests.test_character_graph_prompts import review_responses
+
+    glossary = {"水之江梅": "梅同学"}
+    context = project_context(validate_graph(sister_proposal(), sample_sources()), glossary)
+    snapshot = context.model_dump_json()
+    block_sha256 = hashlib.sha256(context.prompt_block.encode()).hexdigest()
+    cfg.llm.factual_review_enabled = True
+    cfg.llm.factual_repair_rounds = 1
+    bad = valid_llm_script(chars_per_beat=(216, 216))  # Missing required beat structure.
+    too_long = valid_llm_script(chars_per_beat=(600, 600, 600))
+
+    class MutatingProvider(FakeProvider):
+        async def complete(self, system, user, schema=None):
+            glossary["水之江梅"] = "调用中途改名"
+            return await super().complete(system, user, schema)
+
+    provider = MutatingProvider([bad, too_long, valid_llm_script(), *review_responses()])
+    usage = []
+    runs = []
+    script, _ = await generate_script(
+        cfg, track, report, provider, glossary=glossary, character_context=context,
+        usage=usage, review_runs=runs,
+    )
+    assert [call["schema"] for call in provider.calls] == [
+        LLMScript, LLMScript, LLMScript, GraphReviewResponse, BeatPatch, GraphReviewResponse,
+    ]
+    assert [record.round for record in usage] == [
+        "draft", "validation_retry", "budget_rewrite", "factual_review",
+        "factual_repair", "factual_recheck",
+    ]
+    assert runs[0].status == "clean" and runs[0].accepted_rounds == 1
+    assert script.beats[0].narration == "改" * 216
+    assert context.model_dump_json() == snapshot
+    assert "梅同学" in context.prompt_block and "调用中途改名" not in context.prompt_block
+    for call in provider.calls:
+        text = call["user"]
+        assert text.count(context.prompt_block) == 1
+        start = text.index(context.prompt_block)
+        actual = text[start:start + len(context.prompt_block)]
+        assert hashlib.sha256(actual.encode()).hexdigest() == block_sha256

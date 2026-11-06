@@ -1,0 +1,32 @@
+{
+  "index": 2,
+  "url": "https://api.animeko.org/v2/characters/133201",
+  "status": 200,
+  "body": {
+    "character": {
+      "id": 133201,
+      "name": "陸奥こまろ",
+      "nameCn": "陆奥驹絽",
+      "actors": [{
+        "id": 20701,
+        "summary": "SANITIZED_ACTOR_ONLY_133201",
+        "infobox": {"template": "Infobox Crt", "fields": [
+          {"key": "性别", "values": [{"v": "SANITIZED_ACTOR_GENDER_133201"}]}
+        ]}
+      }]
+    },
+    "summary": "学生会庶务。努力活着的女孩。拿手科目是数学，喜欢的食物是红豆面包，喜欢的花是蒲公英。很不会待人处世，几乎没有朋友。",
+    "infobox": {"template": "Infobox Crt", "fields": [
+      {"key": "简体中文名", "values": [{"v": "陆奥驹絽"}]},
+      {"key": "别名", "values": [
+        {"v": "陆奥小麻吕", "k": "第二中文名"},
+        {"v": "", "k": "英文名"},
+        {"v": "陸奥 こまろ", "k": "日文名"},
+        {"v": "みちのく こまろ", "k": "纯假名"},
+        {"v": "Michinoku Komaro", "k": "罗马字"},
+        {"v": "", "k": "昵称"}
+      ]},
+      {"key": "性别", "values": [{"v": "女"}]}
+    ]}
+  }
+}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from tenmin.character_graph.context import CharacterContext
 from tenmin.config import LLMConfig, ProjectConfig
 from tenmin.models import (
     SPEECH_KINDS,
@@ -28,7 +29,7 @@ from tenmin.script.budget import (
 )
 from tenmin.script.factual_evidence import build_screen_text_block
 from tenmin.script.factual_models import ReviewRun
-from tenmin.script.factual_review import review_and_repair
+from tenmin.script.factual_review import build_character_context_block, review_and_repair
 from tenmin.script.llm import LLMProvider
 from tenmin.script.prompt import load_prompt, render_prompt
 from tenmin.script.usage import RoundKind, UsageRecord, track_call
@@ -184,6 +185,7 @@ def build_user_prompt(
     *,
     with_example: bool = True,
     glossary: Mapping[str, str] | None = None,
+    character_context: CharacterContext | None = None,
 ) -> str:
     """拼首轮的 user prompt。
 
@@ -221,6 +223,7 @@ def build_user_prompt(
         highlight_block=build_highlight_block(report),
         dialogue_block=build_dialogue_block(track),
         screen_text_block=build_screen_text_block(track),
+        character_context_block=build_character_context_block(character_context),
         example_block=build_example_section(with_example=with_example),
     )
 
@@ -328,6 +331,7 @@ async def generate_script(
     usage: list[UsageRecord] | None = None,
     review_runs: list[ReviewRun] | None = None,
     reviewer: LLMProvider | None = None,
+    character_context: CharacterContext | None = None,
 ) -> tuple[Script, list[str]]:
     """生成一集的剧本：首稿、结构重试、预算返工，最后事实审稿与局部修复。
 
@@ -347,9 +351,12 @@ async def generate_script(
     rate = cfg.render.rate
     tracks = {track.episode: track}
     reports = {report.episode: report}
-    first_prompt = build_user_prompt(cfg, track, report, glossary=glossary)
+    first_prompt = build_user_prompt(
+        cfg, track, report, glossary=glossary, character_context=character_context,
+    )
     followup_base = build_user_prompt(
-        cfg, track, report, with_example=False, glossary=glossary
+        cfg, track, report, with_example=False, glossary=glossary,
+        character_context=character_context,
     )
     warnings: list[str] = []
 
@@ -456,6 +463,7 @@ async def generate_script(
         glossary=cfg.glossary if glossary is None else glossary,
         stage_warnings=stage_warnings, usage=usage, on_step=review_step,
         reviewer=reviewer,
+        character_context=character_context,
     )
     script, stage_warnings = run.final, run.warnings
     if review_runs is not None:

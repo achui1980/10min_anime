@@ -34,7 +34,7 @@ original_audio、holds、sfx），只替换下列获 contradicted/unsupported �
 ## 有效术语表
 {{glossary}}
 
-## 完整原稿
+{{character_context_block}}## 完整原稿
 {{script}}
 
 ## 程序验证后的问题（含程序回填的引文）

@@ -390,6 +390,15 @@ def test_explicit_review_result_is_required():
     assert "issues" in ReviewResponse.model_json_schema()["required"]
 
 
+def test_legacy_review_contract_has_no_graph_fields(script, evidence):
+    response = ReviewResponse(issues=[issue()])
+    verified = verify_review(response, script, evidence)
+    assert "graph_fact_ids" not in ReviewResponse.model_json_schema()["$defs"]["ReviewIssue"][
+        "properties"
+    ]
+    assert not {"graph_fact_ids", "graph_evidence"} & verified[0].model_dump().keys()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", [0, 2])
 async def test_missing_result_never_cleans_or_adopts(materials, script, stage):

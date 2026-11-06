@@ -15,6 +15,7 @@ from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.util import load_yaml_guess_indent
 
 from tenmin import atomic, config_slices
+from tenmin.character_graph.service import GraphPreparation, prepare_character_graph
 from tenmin.config import EpisodeConfig, ProjectConfig, _parse_project_yaml
 from tenmin.content_check.models import CheckOutcome, ContentCheckError
 from tenmin.content_check.service import check_video
@@ -509,7 +510,12 @@ def _script_inputs(paths: Paths, episode: int) -> list[Path]:
     文件不存在时会被 _is_fresh 自己过滤掉（它只看存在的那些输入），所以无条件列进来是
     安全的 —— 现有的繁中片源压根不会有这个文件。
     """
-    return [paths.dialogue(episode), paths.signals(episode), paths.glossary]
+    inputs = [paths.dialogue(episode), paths.signals(episode), paths.glossary]
+    # Only the service's content identity matters, never cache/diagnostic mtimes.
+    identity = paths.root / ".config/character-graph.json"
+    if identity.exists():
+        inputs.append(identity)
+    return inputs
 
 
 def run_ingest(cfg: ProjectConfig) -> list[DialogueTrack]:
@@ -745,16 +751,40 @@ def _load_matching_script_review(paths: Paths, episode: int) -> dict | None:
         # FIFO 等非普通文件不能读：异常兜底挡不住永久阻塞。
         if not report_path.is_file() or not script_path.is_file():
             return None
-        report = PersistedReviewReport.model_validate_json(
+        validated = PersistedReviewReport.model_validate_json(
             report_path.read_text(encoding="utf-8"), strict=True,
-        ).model_dump(mode="json", exclude_unset=True)
+        )
+        report = validated.model_dump(mode="json", exclude_unset=True)
         if report["episode"] != episode:
             return None
-        if report.get("script_sha256") != hashlib.sha256(script_path.read_bytes()).hexdigest():
+        script_bytes = script_path.read_bytes()
+        if report.get("script_sha256") != hashlib.sha256(script_bytes).hexdigest():
             return None
+        if validated.schema_version == 4:
+            drafts_path = paths.script_review_drafts(episode)
+            if not drafts_path.is_file():
+                return None
+            drafts_bytes = drafts_path.read_bytes()
+            if hashlib.sha256(drafts_bytes).hexdigest() != validated.drafts_sha256:
+                return None
+            validated.bind_scripts(
+                Script.model_validate_json(script_bytes), json.loads(drafts_bytes),
+            )
         return report
     except (OSError, ValueError):
         return None
+
+
+async def _prepare_script_graph(
+    cfg: ProjectConfig, reporter: ProgressReporter | None, warnings: list[str],
+) -> GraphPreparation:
+    def on_event(message: str) -> None:
+        if reporter is not None:
+            reporter.substep("script", 0, 0, message)
+        if "--force" in message or "本次未使用人物图谱，已回退原流程" in message:
+            warnings.append(message)
+
+    return await prepare_character_graph(cfg, on_event=on_event)
 
 
 async def run_script(
@@ -764,6 +794,7 @@ async def run_script(
     *,
     reporter: ProgressReporter | None = None,
     reviewer: LLMProvider | None = None,
+    character_graph: GraphPreparation | None = None,
 ) -> tuple[Script, list[str]]:
     paths = Paths(cfg.root)
     tracks = _load_tracks(cfg)
@@ -774,6 +805,10 @@ async def run_script(
     # 结果是空字典，build_glossary_block 会印「（无术语表）」—— 现有的繁中片源走的就是
     # 这条路（它们压根没有 zh/glossary.json）。
     glossary = effective_glossary(load_glossary(paths.glossary), cfg.glossary)
+    preparation_warnings: list[str] = []
+    # None alone means unprepared; explicit unbound/fallback must not try again.
+    if character_graph is None:
+        character_graph = await _prepare_script_graph(cfg, reporter, preparation_warnings)
     usage: list[UsageRecord] = []
     review_runs: list[ReviewRun] = []
     owned_reviewer = None
@@ -788,6 +823,8 @@ async def run_script(
             cfg, track, report, provider, reporter=reporter, glossary=glossary, usage=usage,
             review_runs=review_runs,
             **({"reviewer": reviewer} if reviewer is not None else {}),
+            **({"character_context": character_graph.context}
+               if character_graph.context is not None else {}),
         )
     except ScriptValidationError as error:
         # 跟下面 LLMSchemaError 的落盘同理：pipeline 是唯一知道产物往哪写的一层。
@@ -833,10 +870,13 @@ async def run_script(
         "provider": review.provider,
         "model": review.model,
     }
-    if review.schema_version >= 3:
+    if review.reviewer_provider is not None and review.reviewer_model is not None:
         metadata.update(
             reviewer_provider=review.reviewer_provider, reviewer_model=review.reviewer_model,
         )
+    graph_fields = {"character_graph_sha256", "character_graph_subject_id", "character_context"}
+    if review.schema_version == 4:
+        metadata.update(review.model_dump(mode="json", include=graph_fields))
     draft_fields = {"before", "candidate", "final"}
     _write_json(
         paths.script_review_drafts(episode),
@@ -845,18 +885,23 @@ async def run_script(
                                for r in review.rounds]},
                    ensure_ascii=False, indent=2),
     )
+    if review.schema_version == 4:
+        metadata["drafts_sha256"] = hashlib.sha256(
+            paths.script_review_drafts(episode).read_bytes(),
+        ).hexdigest()
     # 各文件分别原子发布，不是跨文件事务；报告最后写，旧报告不能凭旧 clean 冒充新稿。
     _write_json(
         paths.script_review(episode),
         json.dumps({**review.model_dump(mode="json", exclude={
             **dict.fromkeys(draft_fields, True), "rounds": {"__all__": {"candidate"}},
             **({"reviewer_provider": True, "reviewer_model": True}
-               if review.schema_version < 3 else {}),
+               if review.reviewer_provider is None else {}),
+            **(dict.fromkeys(graph_fields, True) if review.schema_version < 4 else {}),
         }), **metadata},
                    ensure_ascii=False, indent=2),
     )
     associated = _load_matching_script_review(paths, episode)
-    warnings = list(warnings)
+    warnings = [*preparation_warnings, *warnings]
     if associated is not None:
         report_path = paths.script_review(episode)
         majors = sum(issue["severity"] == "major" for issue in associated["final_issues"])
@@ -1733,6 +1778,12 @@ async def run_pipeline(
                     )
                 probe_duration(video, ffprobe=cfg.render.ffprobe_path)
 
+    # One immutable snapshot, after all media preflight and before any freshness check.
+    # Empty batches (pre-filled episodes without sources) have nothing to generate.
+    character_graph = None
+    if "script" in wanted and target_numbers:
+        character_graph = await _prepare_script_graph(cfg, reporter, warnings)
+
     # --- script 阶段的有界预取 ---
     # 值为 None 表示「这一集的 script 已经最新，不用跑」（跟「还没决定」区分开，
     # 后者是 key 压根不在 dict 里）。
@@ -1778,6 +1829,7 @@ async def run_pipeline(
                         provider,
                         episode=number,
                         reporter=_EpisodeLabelledReporter(reporter, number),
+                        character_graph=character_graph,
                         **({"reviewer": reviewer} if reviewer is not None else {}),
                     )
                 )

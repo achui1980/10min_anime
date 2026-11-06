@@ -50,7 +50,7 @@ excerpt 必须从本轮「完整当前稿」指定字段连续逐字复制，不
 ## 有效术语表
 {{glossary}}
 
-## 完整当前稿
+{{character_context_block}}## 完整当前稿
 {{script}}
 
 ## 当前稿结构警告

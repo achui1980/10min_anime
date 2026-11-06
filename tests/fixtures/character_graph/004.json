@@ -1,0 +1,32 @@
+{
+  "index": 4,
+  "url": "https://api.animeko.org/v2/characters/133202",
+  "status": 200,
+  "body": {
+    "character": {
+      "id": 133202,
+      "name": "古都吹寿子",
+      "nameCn": "古都吹寿子",
+      "actors": [{
+        "id": 18600,
+        "summary": "SANITIZED_ACTOR_ONLY_133202",
+        "infobox": {"template": "Infobox Crt", "fields": [
+          {"key": "性别", "values": [{"v": "SANITIZED_ACTOR_GENDER_133202"}]}
+        ]}
+      }]
+    },
+    "summary": "学生会长。闷骚风云人物。拿手科目是英语，兴趣是用滚筒清理居室，喜欢的食物是凉拌炸茄子，喜欢的花是向日葵，很怕色色的东西（才怪）。朋友很多。其实有弟弟跟妹妹。",
+    "infobox": {"template": "Infobox Crt", "fields": [
+      {"key": "简体中文名", "values": [{"v": "古都吹寿子"}]},
+      {"key": "别名", "values": [
+        {"v": "", "k": "第二中文名"},
+        {"v": "", "k": "英文名"},
+        {"v": "古都吹 寿子", "k": "日文名"},
+        {"v": "ことぶき ひさこ", "k": "纯假名"},
+        {"v": "Kotobuki Hisako", "k": "罗马字"},
+        {"v": "", "k": "昵称"}
+      ]},
+      {"key": "性别", "values": [{"v": "女"}]}
+    ]}
+  }
+}

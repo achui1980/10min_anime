@@ -119,7 +119,7 @@
 
 {{dialogue_block}}
 
-{{screen_text_block}}{{example_block}}## 输出前自检
+{{screen_text_block}}{{character_context_block}}{{example_block}}## 输出前自检
 
 本集素材到此结束。下笔前把这几条再过一遍，违反任一条即为废稿：
 

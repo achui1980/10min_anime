@@ -1038,6 +1038,27 @@ async def test_responses_strict_schema_handles_nested_optional_defaults(monkeypa
     assert Nested.model_json_schema()["properties"]["note"]["default"] is None
 
 
+def test_responses_strict_schema_supports_graph_relation_key_tuples():
+    from pydantic import ValidationError
+
+    from tenmin.character_graph.models import GraphProposal, RelationDisposition
+    from tenmin.script.llm import OpenAIResponsesProvider
+
+    original = GraphProposal.model_json_schema()
+    schema = OpenAIResponsesProvider._strict_schema(GraphProposal)
+    key = schema["$defs"]["RelationDisposition"]["properties"]["relation_keys"]["items"]
+    assert "prefixItems" not in key
+    assert key["items"]["anyOf"] == original["$defs"]["RelationDisposition"][
+        "properties"
+    ]["relation_keys"]["items"]["prefixItems"]
+    assert key["minItems"] == key["maxItems"] == 3
+    assert "prefixItems" in GraphProposal.model_json_schema()["$defs"][
+        "RelationDisposition"
+    ]["properties"]["relation_keys"]["items"]
+    with pytest.raises(ValidationError):
+        RelationDisposition(source_id="source", status="unknown", relation_keys=[[1, 2, 3]])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("schema", [ReviewResponse, BeatPatch])
 @pytest.mark.parametrize("provider_type", [MiniMaxProvider, OpenAICompatibleProvider])

@@ -3488,7 +3488,7 @@ def _spy_translate_and_script(monkeypatch) -> list[str]:
         order.append(f"translate{episode}")
         return TranslatedTrack(episode=episode, lines=[]), []
 
-    async def spy_script(cfg, provider, episode, *, reporter=None):
+    async def spy_script(cfg, provider, episode, *, reporter=None, character_graph=None):
         order.append(f"script{episode}-start")
         await asyncio.sleep(0.05)
         order.append(f"script{episode}-done")

@@ -1132,6 +1132,10 @@ class OpenAIResponsesProvider(OpenAICompatibleProvider):
                     normalize(child)
             elif isinstance(node, dict):
                 node.pop("default", None)
+                if "prefixItems" in node:
+                    # Responses requires homogeneous array items. Retain tuple
+                    # length here; Pydantic still enforces positional types locally.
+                    node["items"] = {"anyOf": node.pop("prefixItems")}
                 if node.get("type") == "object" and "properties" in node:
                     node["additionalProperties"] = False
                     node["required"] = list(node["properties"])
