@@ -102,6 +102,7 @@ def fake_script_response(episode: int = 2):
     ]
     roles = ["hook", "act", "climax", "act", "outro"]
     return LLMScript(
+        events=[],
         beats=[
             LLMBeat(
                 id=f"b{i + 1}",
@@ -1558,7 +1559,7 @@ async def test_run_pipeline_batch_mode_runs_full_pipeline_for_all_episodes(
 
     warnings = await run_pipeline(project, provider, tts_engine=tts_engine)
 
-    assert warnings == []
+    assert len(warnings) == 2 and all("[empty_events]" in w for w in warnings)
     paths = Paths(project.root)
     for number in (1, 2):
         assert paths.dialogue(number).exists()
@@ -2414,6 +2415,7 @@ async def test_run_script_persists_the_rejected_draft(project):
     run_ingest(project)
     run_signals(project)
     bad = LLMScript(
+        events=[],
         beats=[
             LLMBeat(
                 id=f"b{i + 1}",
@@ -2437,25 +2439,24 @@ async def test_run_script_persists_the_rejected_draft(project):
 
 
 @pytest.mark.asyncio
-async def test_run_script_persists_an_empty_warnings_file(project):
+async def test_run_script_persists_explicit_empty_event_diagnostic(project):
     """warnings 原来只在内存里攒着、运行末尾由 cli.py 打一次黄字：不落盘、不进对照表，
     而阶段一旦 fresh 就被跳过，重跑连黄字都不再出现。于是 validate.py 里那批「只给
     warning」的检查在「没人盯终端」的用法下等于空转。
 
-    没有 warning 也要写文件：空列表 = 查过了没发现问题，文件缺失 = 从没跑过，
-    这两件事必须能分开。"""
+    显式空事件清单现在产生人工核查提示；它也必须跟随本稿落盘。"""
     run_ingest(project)
     run_signals(project)
     paths = Paths(project.root)
     _, warnings = await run_script(
         project, FakeProvider([fake_script_response()]), episode=2
     )
-    assert warnings == []
+    assert len(warnings) == 1 and "[empty_events]" in warnings[0]
     path = paths.script_warnings(2)
     assert path.exists()
     assert json.loads(path.read_text(encoding="utf-8")) == {
         "episode": 2,
-        "warnings": [],
+        "warnings": warnings,
     }
 
 
@@ -2464,6 +2465,7 @@ async def test_run_script_persists_the_warnings_it_found(project):
     """3 个节点、零 climax：两条结构 warning，都不判错（min_beats 还是 3）。
     这就是「只落盘不判错」那一档要留下的证据。"""
     off_spec = LLMScript(
+        events=[],
         beats=[
             LLMBeat(
                 id=f"b{i + 1}",

@@ -340,16 +340,17 @@ async def test_never_bound_keeps_legacy_prompt_report_and_inputs(project, monkey
     artifacts = [paths.script(1), paths.script_review_drafts(1), paths.script_review(1)]
     values = [hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts]
     values += [hashlib.sha256(c["user"].encode()).hexdigest() for c in provider.calls]
-    # Captured from workspace bytes before pipeline integration.
+    # Generation includes event-selection guidance and dialogue positions;
+    # Script/drafts/report and review retain their explicit events=[] baseline.
     assert values == LEGACY_DIGESTS
 
 
 LEGACY_DIGESTS = [
-    "23e91b20f1dae1a8dc7c6403443c2ed7cc68c13efb0931ff75b8f906d7dde135",
-    "9aa5a77f5e5e8250d7a80c1d94c9a7f2331c51e7c89c5b9c83b38afe743646dd",
-    "c1a3e0a64bfb3ec9d985b7facf9a612c3cd3c0793c83132567da691f3874b931",
-    "73e1f2a7f82e739822e05d077cce21a898d325b666849b4d8f0b558f381eb60c",
-    "b1cabe4d6626ee5ce57fb5aed91319487ebe3310df3f6c5e63f8f82dd39c95db",
+    "5d095511eb9692d3972c9e338105b377e38f92ddcc1475fbddc8ffddce052481",
+    "f99a0daa2b8937e645a3d374b98fca1474930cd6648a462f6183219157c02f55",
+    "cfa3308d78497f0e79b69893b266a4d2638076e0e6fb517da82a4fe507583900",
+    "4fbf4c4efae671bc22f197862e0e1be05532a5d2c8886dbb1a675e2841f73eb4",
+    "d658137755f811f2268ebe7963910d4ce977630fe026e5558ca2e10ac480fc5f",
 ]
 
 

@@ -33,6 +33,7 @@ def build_llm_payload(highlight_starts: list[float]) -> dict:
     """
     a, b, c = highlight_starts[0], highlight_starts[1], highlight_starts[2]
     return {
+        "events": [],
         "beats": [
             {
                 "id": "b1",

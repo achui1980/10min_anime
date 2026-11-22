@@ -24,6 +24,17 @@ from tenmin.config_slices import (
 from tenmin.pipeline import STAGES
 
 
+def test_docgen_slice_keeps_historical_bytes_when_event_sources_change():
+    cfg = ProjectConfig(slug="test", show="测试", episodes=[
+        EpisodeConfig(number=1, video="old.mp4"),
+    ])
+    expected = '{\n  "render": {\n    "rate": "+0%"\n  }\n}\n'
+    assert slice_payload(cfg, "docgen", cfg.episodes[0]) == expected
+    cfg.episodes[0].video = "new.mp4"
+    cfg.render.ffprobe_path = "/different/ffprobe"
+    assert slice_payload(cfg, "docgen", cfg.episodes[0]) == expected
+
+
 def test_multiround_default_slice_bytes_preserve_current_baseline(tmp_path):
     cfg = ProjectConfig(slug="test", show="测试")
     payload = slice_payload(cfg, "script", None)

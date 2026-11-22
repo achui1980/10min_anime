@@ -25,11 +25,60 @@ from tenmin.script.single import (
     build_highlight_block,
     build_user_prompt,
     generate_script,
+    to_llm_script,
     to_script,
 )
 from tenmin.script.usage import UsageRecord
 
 from .fakes import FakeProvider
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [False, True])
+async def test_budget_choice_keeps_matching_events(cfg, track, report, accepted):
+    from tenmin.models import ScriptEvent
+
+    first = valid_llm_script((400,) * 5)
+    candidate = valid_llm_script(((216 if accepted else 500),) * 5)
+    for draft, event_id in [(first, "first"), (candidate, "candidate")]:
+        draft.events = [ScriptEvent(
+            id=event_id, episode=2, summary="身份揭示", reasons=["reveal"],
+            priority="must", priority_reason="剧情", understanding_start=7.12,
+            understanding_end=14, evidence_lines=[1, 2], context_note="",
+            visual_pending=[event_id + "表情"], beat_ids=[draft.beats[0].id], omission_reason="",
+        )]
+    runs = []
+    final, warnings = await generate_script(cfg, track, report, FakeProvider([first, candidate]),
+                                            review_runs=runs)
+    chosen, rejected = ("candidate", "first") if accepted else ("first", "candidate")
+    assert [e.id for e in final.events] == [chosen]
+    event_warnings = [w for w in warnings if w.startswith("事件 ")]
+    assert event_warnings and all(w.startswith(f"事件 {chosen} ") for w in event_warnings)
+    assert any("duration_unverified" in w for w in event_warnings)
+    assert not any("repair_unverified" in w for w in event_warnings)
+    assert not any(rejected + "表情" in w for w in warnings)
+    assert not any(w.startswith("事件 ") for w in runs[0].warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("duration", "code"), [
+    (None, "duration_unverified"), (10, "invalid_window"), (20, None),
+])
+async def test_final_event_window_uses_only_confirmed_source_duration(
+    cfg, track, report, duration, code,
+):
+    from tenmin.models import ScriptEvent
+
+    draft = valid_llm_script()
+    draft.events = [ScriptEvent(id="window", episode=2, summary="揭示", reasons=["reveal"],
+        priority="must", priority_reason="剧情", understanding_start=7.12,
+        understanding_end=14, evidence_lines=[1, 2], context_note="", visual_pending=[],
+        beat_ids=[draft.beats[0].id], omission_reason="")]
+    final, warnings = await generate_script(cfg, track, report, FakeProvider([draft]),
+                                            source_duration=duration)
+    assert final.events == draft.events
+    event_warnings = [w for w in warnings if w.startswith("事件 ")]
+    assert ([code] if code else []) == [w.split("[")[1].split("]")[0] for w in event_warnings]
 
 
 def dline(idx, start, end, text, kind="dialogue", speaker=None, suspect=False):
@@ -138,6 +187,7 @@ def valid_llm_script(chars_per_beat=(216, 216, 216, 216, 216)):
         return f"阶段{i}：入职即地狱"
 
     return LLMScript(
+        events=[],
         beats=[
             # 起点 10/310/610/… 全部避开 op_range (153.486, 224.681) 与 ed_range；
             # 只有 beat1 anchor 到第 1 行（偏差 2.88s 在 5s 容差内）；
@@ -156,6 +206,52 @@ def valid_llm_script(chars_per_beat=(216, 216, 216, 216, 216)):
 
 
 # --- prompt 素材块 ---
+
+
+def test_dialogue_positions_distinguish_duplicate_cue_ids():
+    track = DialogueTrack(episode=2, duration=20, lines=[
+        dline(7, 0, 1, "staff", kind="credits"),
+        dline(7, 1, 2, "第一段", speaker="甲"),
+        dline(7, 1, 2, "第二段", kind="monologue"),
+        dline(10, 3, 3, "零时长", suspect=True),
+    ])
+    track.lines[1].merged_from = [7, 8, 9]
+    rows = build_dialogue_block(track).splitlines()
+    assert rows == [
+        "7(+8,9) | 1.0 - 2.0 | 甲 | dialogue | pos=2 | 第一段",
+        "7 | 1.0 - 2.0 | - | monologue | pos=3 | 第二段",
+        "10 | 3.0 - 3.0 | - | dialogue ? | pos=4 | 零时长",
+    ]
+    track.lines = track.lines[1:3]
+    rows = build_dialogue_block(track).splitlines()
+    assert "pos=1" in rows[0] and "pos=2" in rows[1]
+
+
+@pytest.mark.parametrize(("start", "end"), [
+    (7.12, 14.04), (7.16, 14.04), (7.123456789012345, 14.043456789012345),
+])
+def test_dialogue_bounds_round_trip_without_rounding(start, end):
+    line = dline(7, start, end, "身份揭示", speaker="甲")
+    line.merged_from = [7, 8]
+    track = DialogueTrack(episode=2, duration=20, lines=[line])
+    row = build_dialogue_block(track)
+    columns = row.split(" | ")
+    assert columns[0] == "7(+8)"
+    assert columns[2:] == ["甲", "dialogue", "pos=1", "身份揭示"]
+    assert tuple(map(float, columns[1].split(" - "))) == (start, end)
+
+
+def test_prompt_selects_anime_events_without_mechanical_signals(cfg, track):
+    prompt = build_user_prompt(cfg, track, SignalReport(episode=2), with_example=False)
+    for rule in (
+        "没有机械信号", "must", "optional", "omit", "plot", "reveal",
+        "relationship", "emotion", "comedy", "铺垫", "撤回", "结果",
+        "理解区间不是 clip", "evidence_lines", "pos", "idx", "cg:",
+        "visual_pending", "待看片确认", "omission_reason", "beat_ids",
+        "events + beats", "不证明语义正确",
+    ):
+        assert rule in prompt
+    assert "pos=1" in prompt and "pos=2" in prompt
 
 
 def test_dialogue_block_skips_credits_and_noise(track):
@@ -181,7 +277,7 @@ def test_dialogue_block_gives_plain_seconds(track):
     秒 —— 超过 validate 的 ANCHOR_OVERWRITE_MAX_SECONDS(60)，于是不纠正只 warning，
     接着大概率被当成越界 clip 丢掉。顺带：秒数比时间码短一半，408 行省约 4.9k 字符。"""
     line = next(ln for ln in build_dialogue_block(track).splitlines() if "你是谁" in ln)
-    assert line.startswith("1 | 7.1 - 11.5 |")
+    assert line.startswith("1 | 7.12 - 11.48 |")
 
 
 def test_dialogue_block_does_not_leak_clock_timestamps(track):
@@ -422,7 +518,7 @@ async def test_generate_script_happy_path(cfg, track, report):
     script, warnings = await generate_script(cfg, track, report, provider)
     assert len(script.beats) == 5
     assert script.est_total_seconds == pytest.approx(240.0)
-    assert warnings == []
+    assert len(warnings) == 1 and "[empty_events]" in warnings[0]
     assert len(provider.calls) == 1
 
 
@@ -477,6 +573,7 @@ async def test_generate_script_puts_the_glossary_into_the_rework_prompt_too(
 @pytest.mark.asyncio
 async def test_generate_script_retries_once_on_validation_error(cfg, track, report):
     bad = LLMScript(
+        events=[],
         beats=[
             llm_beat("b1", "Hook 开场", "hook", 360, 9000.0, 9005.0),
             llm_beat("b2", "阶段一", "act", 360, 100.0, 105.0),
@@ -491,7 +588,7 @@ async def test_generate_script_retries_once_on_validation_error(cfg, track, repo
 
 @pytest.mark.asyncio
 async def test_generate_script_gives_up_after_second_validation_error(cfg, track, report):
-    bad = LLMScript(beats=[llm_beat("b1", "Hook 开场", "hook", 360, 9000.0, 9005.0)])
+    bad = LLMScript(events=[], beats=[llm_beat("b1", "Hook 开场", "hook", 360, 9000.0, 9005.0)])
     # 显式钉住 1 次重试，不吃默认值：这条测的是「重试耗尽就放弃」，
     # 不是「默认重试几次」（那是 test_validation_retries_comes_from_config 的活）。
     cfg.llm.validation_retries = 1
@@ -561,9 +658,56 @@ def test_system_prompt_comes_from_the_prompt_file():
 # --- E8：to_script 的字段映射不能静默漏字段 ---
 
 
+def test_events_round_trip_independently(cfg):
+    event = {
+        "id": "e1", "episode": 2, "summary": "侍从说明自己的身份",
+        "reasons": ["plot", "reveal", "relationship", "emotion", "comedy"],
+        "priority": "must", "priority_reason": "为后续关系提供前因",
+        "understanding_start": 7.12, "understanding_end": 14.0,
+        "evidence_lines": [1, 2], "context_note": "保留身份说明",
+        "visual_pending": ["确认对方的反应"], "beat_ids": ["b1"],
+        "omission_reason": "",
+    }
+    original = LLMScript.model_validate({"events": [event], "beats": []})
+    internal = to_script(original, cfg, 2)
+    restored = to_llm_script(internal)
+    assert internal.events[0].model_dump() == event
+    assert restored.events == original.events
+    assert type(original).model_validate_json(restored.model_dump_json()) == original
+
+    internal.events[0].summary = "内部稿编辑"
+    for field in ("reasons", "evidence_lines", "visual_pending", "beat_ids"):
+        getattr(internal.events[0], field).clear()
+    internal.events.clear()
+    assert original.events[0].model_dump() == event
+    assert restored.events[0].model_dump() == event
+
+    restored.events[0].context_note = "返工稿编辑"
+    for field in ("reasons", "evidence_lines", "visual_pending", "beat_ids"):
+        getattr(restored.events[0], field).clear()
+    restored.events.clear()
+    assert original.events[0].model_dump() == event
+
+    internal = to_script(original, cfg, 2)
+    restored = to_llm_script(internal)
+    restored.events[0].summary = "返工稿编辑"
+    for field in ("reasons", "evidence_lines", "visual_pending", "beat_ids"):
+        getattr(restored.events[0], field).clear()
+    restored.events.clear()
+    assert internal.events[0].model_dump() == event
+    assert original.events[0].model_dump() == event
+
+    from tenmin.script.budget import apply_estimates
+
+    estimated = apply_estimates(internal)
+    assert estimated.est_total_seconds == 0.0
+    assert estimated.events[0].model_dump() == event
+
+
 def test_to_script_covers_every_llm_field():
     """原来是手工逐字段搬运，给 Clip/Beat 新增字段时会静默丢失（不报错、不传值）。"""
     llm = LLMScript(
+        events=[],
         beats=[
             LLMBeat(
                 id="b1",
@@ -648,6 +792,7 @@ def test_dialogue_block_omits_the_marker_when_nothing_was_merged(track):
 @pytest.mark.asyncio
 async def test_retry_sends_the_previous_draft_back(cfg, track, report):
     bad = LLMScript(
+        events=[],
         beats=[
             llm_beat("b1", "Hook 开场", "hook", 360, 9000.0, 9080.0),
             llm_beat("b2", "阶段一", "act", 360, 100.0, 180.0),
@@ -736,7 +881,7 @@ async def test_warnings_of_the_kept_first_draft_are_reported(cfg, track, report)
 
 @pytest.mark.asyncio
 async def test_validation_retries_comes_from_config(cfg, track, report):
-    bad = LLMScript(beats=[llm_beat("b1", "Hook 开场", "hook", 360, 9000.0, 9080.0)])
+    bad = LLMScript(events=[], beats=[llm_beat("b1", "Hook 开场", "hook", 360, 9000.0, 9080.0)])
     # 3 而不是 2：2 跟现在的默认值重合，重合就证明不了这个字段真的被读了。
     cfg.llm.validation_retries = 3
     provider = FakeProvider([bad, bad, bad, valid_llm_script()])
@@ -763,7 +908,7 @@ async def test_budget_tolerance_comes_from_config(cfg, track, report):
     provider = FakeProvider([valid_llm_script(chars_per_beat=(258,) * 5)])
     _, warnings = await generate_script(cfg, track, report, provider)
     assert len(provider.calls) == 1
-    assert warnings == []
+    assert len(warnings) == 1 and "[empty_events]" in warnings[0]
 
 
 # --- E1：校验失败时把最后一版稿子留下来 ---
@@ -775,7 +920,7 @@ async def test_final_validation_error_carries_the_rejected_script(cfg, track, re
     产物一点没留。"""
     from tenmin.script.validate import ScriptValidationError
 
-    bad = LLMScript(beats=[llm_beat("b1", "Hook 开场", "hook", 360, 9000.0, 9080.0)])
+    bad = LLMScript(events=[], beats=[llm_beat("b1", "Hook 开场", "hook", 360, 9000.0, 9080.0)])
     provider = FakeProvider([bad] * (1 + cfg.llm.validation_retries))
     with pytest.raises(ScriptValidationError) as exc:
         await generate_script(cfg, track, report, provider)

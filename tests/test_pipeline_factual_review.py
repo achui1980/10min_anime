@@ -27,7 +27,7 @@ def read_json(path):
 
 
 def draft(episode=1):
-    return LLMScript(beats=[
+    return LLMScript(events=[], beats=[
         LLMBeat(id=f"B{i + 1}", label=f"节点{i + 1}", role=role,
                 narration="测试旁白" * 20,
                 clips=[LLMClip(episode=episode, start=10 + i * 40, end=40 + i * 40,
@@ -321,7 +321,8 @@ async def test_generator_must_supply_exactly_one_review_run(project, monkeypatch
         project, FakeProvider([draft(), ReviewResponse(issues=[])]), 1,
     )
 
-    async def generate(cfg, track, report, provider, *, reporter, glossary, usage, review_runs):
+    async def generate(cfg, track, report, provider, *, reporter, glossary, usage, review_runs,
+                       source_duration):
         review_runs.extend([ReviewRun(
             episode=1, status="disabled", provider=cfg.llm.provider, model=cfg.llm.model,
             input_sha256="0" * 64, before=script, final=script, selection_reason="test double",

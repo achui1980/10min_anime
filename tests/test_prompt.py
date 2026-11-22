@@ -178,14 +178,14 @@ def test_no_screen_text_preserves_existing_prompt_bytes():
         ProjectConfig(show="测试", slug="test"), track,
         SignalReport(episode=1), with_example=False,
     )
-    # Exclude the intentionally added writing guidance from the historical byte baseline.
+    # Exclude natural-writing guidance; retain event rules/positions in this baseline.
     template = load_prompt("single_episode.md")
     guidance = "### 素材含糊时的自然话术\n" + template.split(
         "### 素材含糊时的自然话术\n", 1,
     )[1].split("### 留白（holds）", 1)[0]
     assert prompt.count(guidance) == 1
     assert hashlib.sha256(prompt.replace(guidance, "", 1).encode()).hexdigest() == (
-        "555d239bcdd92bd2325090faf41737341914103829716414a05bde93c5f0f91b"
+        "90342ede636e9eb37a83cb7a3ac8d94b99c47fe0516cd2a406a83acdf2d2620c"
     )
 
 

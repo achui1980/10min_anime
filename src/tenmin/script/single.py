@@ -27,6 +27,12 @@ from tenmin.script.budget import (
     needs_rewrite,
     rewrite_instruction,
 )
+from tenmin.script.events import (
+    EventContext,
+    accepted_repair_beat_ids,
+    check_events,
+    event_warnings,
+)
 from tenmin.script.factual_evidence import build_screen_text_block
 from tenmin.script.factual_models import ReviewRun
 from tenmin.script.factual_review import build_character_context_block, review_and_repair
@@ -91,7 +97,7 @@ _AUDIO_FIELDS = tuple(
 
 def build_dialogue_block(track: DialogueTrack) -> str:
     rows = []
-    for line in track.lines:
+    for pos, line in enumerate(track.lines, start=1):
         # 刻意不用 intervals.is_spoken：那个谓词还要求 duration > 0，是给区间运算用的。
         # 这里是「给 LLM 看的台词清单」，一条被坏时间码夹成零时长的行，正文照样是
         # 剧情内容，不能从上下文里抹掉。
@@ -104,9 +110,11 @@ def build_dialogue_block(track: DialogueTrack) -> str:
         # 格式 `7(+8,9)`。
         extra = ",".join(str(m) for m in line.merged_from if m != line.idx)
         number = f"{line.idx}(+{extra})" if extra else str(line.idx)
+        # 默认 float 文本可精确往返：事件理解区间必须完整覆盖原始对白时间，
+        # 固定小数位会把 end 向下或 start 向上舍入，忠实抄写也会被判越界。
         rows.append(
-            f"{number} | {line.start:.1f} - {line.end:.1f}"
-            f" | {line.speaker or '-'} | {line.kind}{mark} | {line.text}"
+            f"{number} | {line.start} - {line.end}"
+            f" | {line.speaker or '-'} | {line.kind}{mark} | pos={pos} | {line.text}"
         )
     return "\n".join(rows)
 
@@ -249,7 +257,7 @@ def to_llm_script(script: Script) -> LLMScript:
             for clip in beat.clips
         ]
         beats.append(LLMBeat.model_validate(data))
-    return LLMScript(beats=beats)
+    return LLMScript(beats=beats, events=[event.model_copy(deep=True) for event in script.events])
 
 
 def _followup_prompt(base: str, previous: Script, heading: str, instruction: str) -> str:
@@ -317,6 +325,7 @@ def to_script(llm_script: LLMScript, cfg: ProjectConfig, episode: int) -> Script
         episodes=[episode],
         target_seconds=cfg.target_seconds,
         beats=beats,
+        events=[event.model_copy(deep=True) for event in llm_script.events],
     )
 
 
@@ -332,6 +341,7 @@ async def generate_script(
     review_runs: list[ReviewRun] | None = None,
     reviewer: LLMProvider | None = None,
     character_context: CharacterContext | None = None,
+    source_duration: float | None = None,
 ) -> tuple[Script, list[str]]:
     """生成一集的剧本：首稿、结构重试、预算返工，最后事实审稿与局部修复。
 
@@ -343,6 +353,7 @@ async def generate_script(
     正文，正是最会把专有名词写飘的那一轮。
 
     `usage` 按实际调用记录用量；`review_runs` 收集本集唯一审稿结果，省略仍照常审稿。
+    `source_duration` 仅用于最终事件诊断；未知时不借用对白轨末尾充当源片上界。
     """
     reporter = reporter or NullProgressReporter()
     llm = cfg.llm
@@ -473,6 +484,13 @@ async def generate_script(
     # 「clip 落在片头曲内，丢弃」）在触发返工时就已经进了列表，而那份稿子随后被丢弃，
     # 用户看到的是在描述一份**不存在的稿子**。
     warnings.extend(stage_warnings)
+    try:
+        repaired_beats = accepted_repair_beat_ids(run)
+    except ValueError:
+        repaired_beats = None
+    warnings.extend(event_warnings(check_events(
+        script, EventContext(track, source_duration, repaired_beats),
+    )))
     if needs_rewrite(script, llm.budget_tolerance, rate=rate):
         warnings.append(
             f"估算时长 {script.est_total_seconds:.1f} 秒仍超出容差 "

@@ -74,6 +74,29 @@ def replacement_for(beat, **updates):
     return LLMBeat.model_validate({**data, **beat.audio.model_dump(), **updates})
 
 
+def test_local_patch_preserves_events(script, evidence):
+    from tenmin.models import ScriptEvent
+    from tenmin.script import events
+
+    script.events = [ScriptEvent(id="e1", episode=1, summary="对白揭示", reasons=["plot"],
+        priority="must", priority_reason="剧情", understanding_start=10, understanding_end=12,
+        evidence_lines=[1], context_note="", visual_pending=[], beat_ids=["B1", "B2"],
+        omission_reason="")]
+    verified = verify_review(ReviewResponse(issues=[issue()]), script, evidence)
+    before = script.model_dump_json()
+    patched = apply_patch(script, BeatPatch(beats=[replacement_for(
+        script.beats[0], narration="根据证据修改",
+    )]), verified)
+    assert patched.events == script.events
+    assert patched.beats[1:] == script.beats[1:]
+    assert script.model_dump_json() == before
+    changed = events.changed_beat_ids(script, patched)
+    assert changed == frozenset({"B1"})
+    diagnostics = events.check_events(patched, events.EventContext(None, 300, changed))
+    rechecks = [d for d in diagnostics if d.code == "repair_recheck"]
+    assert len(rechecks) == 1 and "B1" in rechecks[0].message and "B2" not in rechecks[0].message
+
+
 def test_verify_backfills_only_bundle_evidence_in_requested_order(script, evidence):
     response = ReviewResponse(issues=[issue(excerpt=" \n测试旁白\t", evidence_ids=[3, 1])])
     before_response = response.model_dump_json()
@@ -892,7 +915,9 @@ async def test_generation_returns_reviewed_repair_and_only_final_warning_lineage
     final, warnings = result
     assert final.beats[0].narration == "根据证据修复" * 15
     assert len(runs) == 1 and runs[0].candidate_accepted
-    assert final == runs[0].final and warnings == runs[0].warnings
+    assert final == runs[0].final
+    assert [w for w in warnings if not w.startswith("事件 ")] == runs[0].warnings
+    assert any("[empty_events]" in w for w in warnings)
     assert not any("已撤销" in warning for warning in warnings)
     assert "已撤销" in provider.calls[1]["user"]
     assert [r.round for r in usage] == [
@@ -1215,7 +1240,9 @@ async def test_multiround_generation_sink_progress_and_best_warnings(generation)
         cfg, track, signals, provider, review_runs=runs, usage=usage, reporter=reporter,
     )
     assert len(runs) == 1 and runs[0].accepted_rounds == 3
-    assert len(usage) == 8 and final == runs[0].final and warnings == runs[0].warnings
+    assert len(usage) == 8 and final == runs[0].final
+    assert [w for w in warnings if not w.startswith("事件 ")] == runs[0].warnings
+    assert any("[empty_events]" in w for w in warnings)
     assert [call[2] for call in reporter.calls] == list(range(1, 9))
     assert all(call[3] == 10 for call in reporter.calls)
     recheck = provider.calls[5]["user"]

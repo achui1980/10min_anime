@@ -117,7 +117,11 @@ def test_audio_cell_multiple_holds():
 # --- 整表渲染 ---
 
 
-def test_render_table_exact_output():
+def test_legacy_table_is_byte_identical():
+    from tenmin.docgen.narration import render_narration
+    from tenmin.models import ScriptEvent
+    from tenmin.script.events import EventContext
+
     s = script(
         [
             beat(
@@ -136,7 +140,7 @@ def test_render_table_exact_output():
             ),
         ]
     )
-    assert render_table(s) == (
+    expected = (
         "# 才女的侍从 第 2 集 解说方案\n"
         "\n"
         "旁白 6 字 · 估算时长 4 秒 · 2 个节点\n"
@@ -150,6 +154,17 @@ def test_render_table_exact_output():
         "\n"
         "★ = 该片段命中无字幕演出高光区间，纯字幕方案取不到\n"
     )
+    assert render_table(s) == expected
+    assert render_table(s, event_context=EventContext(None, None)) == expected
+    assert render_narration(s) == "文案甲\n\n文案乙\n"
+    s.events = [ScriptEvent(
+        id="e1", episode=2, summary="事件概述", reasons=["plot"], priority="must",
+        priority_reason="必要铺垫", understanding_start=0, understanding_end=10,
+        evidence_lines=[1], context_note="", visual_pending=[], beat_ids=["b1"],
+        omission_reason="",
+    )]
+    assert render_narration(s) == "文案甲\n\n文案乙\n"
+    assert render_table(s).startswith(expected + "\n## 本集事件选择\n")
 
 
 def test_render_table_ends_with_single_newline():

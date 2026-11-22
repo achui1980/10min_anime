@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from tenmin.models import AudioDirection, Beat, Clip, Script
 from tenmin.script.budget import beat_seconds, narration_chars
+from tenmin.script.events import EventContext
 from tenmin.timecode import format_timestamp, readable_seconds
 
 COLUMNS = ("节点", "原片截取时间戳", "建议画面特征", "分段解说文案", "剪辑与原声处理")
@@ -89,7 +90,7 @@ def _total_estimate(script: Script) -> float:
     return sum(_beat_estimate(beat) for beat in script.beats)
 
 
-def render_table(script: Script) -> str:
+def render_table(script: Script, *, event_context: EventContext | None = None) -> str:
     if len(script.episodes) == 1:
         title = f"# {script.show} 第 {script.episodes[0]} 集 解说方案"
     else:
@@ -124,4 +125,11 @@ def render_table(script: Script) -> str:
             + " |"
         )
     lines.extend(["", LEGEND])
-    return "\n".join(lines) + "\n"
+    output = "\n".join(lines) + "\n"
+    if not script.events:
+        return output
+
+    from tenmin.docgen.events import render_event_section
+
+    context = event_context if event_context is not None else EventContext(None, None)
+    return output + "\n" + render_event_section(script, context)

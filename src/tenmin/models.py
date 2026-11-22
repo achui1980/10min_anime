@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 LineKind = Literal["dialogue", "monologue", "screen_text", "credits", "noise"]
 
@@ -311,6 +311,37 @@ class Beat(_StageModel):
     est_seconds: float = 0.0
 
 
+class ScriptEvent(_StageModel):
+    """同稿的事件选择依据；有限区间及引用的语义问题留给事件诊断。"""
+
+    id: NonBlankStr
+    episode: StrictInt
+    summary: NonBlankStr
+    reasons: list[Literal["plot", "reveal", "relationship", "emotion", "comedy"]] = Field(
+        min_length=1
+    )
+    priority: Literal["must", "optional", "omit"]
+    priority_reason: NonBlankStr
+    understanding_start: float = Field(allow_inf_nan=False)
+    understanding_end: float = Field(allow_inf_nan=False)
+    evidence_lines: list[StrictInt]
+    context_note: str
+    visual_pending: list[str]
+    beat_ids: list[NonBlankStr]
+    omission_reason: str
+
+
+def _reject_duplicate_event_ids(events: Sequence[ScriptEvent]) -> None:
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for event in events:
+        if event.id in seen and event.id not in duplicates:
+            duplicates.append(event.id)
+        seen.add(event.id)
+    if duplicates:
+        raise ValueError(f"event id 重复：{'、'.join(duplicates)}")
+
+
 class Script(_StageModel):
     show: str
     mode: Literal["single_episode", "season"] = "single_episode"
@@ -324,10 +355,12 @@ class Script(_StageModel):
     target_seconds: float = Field(default=240.0, gt=0)
     est_total_seconds: float = 0.0
     beats: list[Beat] = Field(default_factory=list)
+    events: list[ScriptEvent] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check_unique_beat_ids(self) -> Script:
         _reject_duplicate_beat_ids(self.beats)
+        _reject_duplicate_event_ids(self.events)
         return self
 
 
@@ -363,10 +396,12 @@ class LLMBeat(_StageModel):
 
 class LLMScript(_StageModel):
     beats: list[LLMBeat] = Field(default_factory=list)
+    events: list[ScriptEvent]
 
     @model_validator(mode="after")
     def _check_unique_beat_ids(self) -> LLMScript:
         _reject_duplicate_beat_ids(self.beats)
+        _reject_duplicate_event_ids(self.events)
         return self
 
 

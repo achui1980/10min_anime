@@ -46,6 +46,7 @@ from tenmin.render.subtitles import check_cue_legibility, render_ass
 from tenmin.render.timeline import build_timeline, detect_voice_pauses, sentence_cues
 from tenmin.render.tts import TTSEngine, synthesize_track
 from tenmin.render.video import render_video
+from tenmin.script.events import EventContext
 from tenmin.script.factual_models import PersistedReviewReport, ReviewRun
 from tenmin.script.llm import LLMProvider, LLMSchemaError
 from tenmin.script.single import generate_script
@@ -743,34 +744,63 @@ def _load_reports(cfg: ProjectConfig) -> list[SignalReport]:
     return reports
 
 
+def _load_bound_script_review(
+    paths: Paths, episode: int,
+) -> tuple[PersistedReviewReport, dict | None] | None:
+    """Read one digest-bound snapshot; v4 additionally authenticates all retained drafts."""
+    report_path = paths.script_review(episode)
+    script_path = paths.script(episode)
+    # FIFO 等非普通文件不能读：异常兜底挡不住永久阻塞。
+    if not report_path.is_file() or not script_path.is_file():
+        return None
+    validated = PersistedReviewReport.model_validate_json(
+        report_path.read_text(encoding="utf-8"), strict=True,
+    )
+    if validated.episode != episode:
+        return None
+    script_bytes = script_path.read_bytes()
+    if validated.script_sha256 != hashlib.sha256(script_bytes).hexdigest():
+        return None
+    drafts = None
+    if validated.schema_version == 4:
+        drafts_path = paths.script_review_drafts(episode)
+        if not drafts_path.is_file():
+            return None
+        drafts_bytes = drafts_path.read_bytes()
+        if hashlib.sha256(drafts_bytes).hexdigest() != validated.drafts_sha256:
+            return None
+        drafts = json.loads(drafts_bytes)
+        validated.bind_scripts(Script.model_validate_json(script_bytes), drafts)
+    return validated, drafts
+
+
 def _load_matching_script_review(paths: Paths, episode: int) -> dict | None:
     """只认与当前正式稿字节绑定的已知版本报告；缺诊断不触发模型调用。"""
     try:
-        report_path = paths.script_review(episode)
-        script_path = paths.script(episode)
-        # FIFO 等非普通文件不能读：异常兜底挡不住永久阻塞。
-        if not report_path.is_file() or not script_path.is_file():
+        loaded = _load_bound_script_review(paths, episode)
+        return loaded[0].model_dump(mode="json", exclude_unset=True) if loaded else None
+    except (OSError, ValueError):
+        return None
+
+
+def _load_event_repair_beats(paths: Paths, episode: int) -> frozenset[str] | None:
+    """Recover repair attribution only from authenticated report/script/drafts bindings."""
+    from tenmin.script.events import accepted_repair_beat_ids
+
+    try:
+        loaded = _load_bound_script_review(paths, episode)
+        if loaded is None:
             return None
-        validated = PersistedReviewReport.model_validate_json(
-            report_path.read_text(encoding="utf-8"), strict=True,
-        )
-        report = validated.model_dump(mode="json", exclude_unset=True)
-        if report["episode"] != episode:
+        report, drafts = loaded
+        if drafts is None or report.drafts_sha256 is None:
             return None
-        script_bytes = script_path.read_bytes()
-        if report.get("script_sha256") != hashlib.sha256(script_bytes).hexdigest():
-            return None
-        if validated.schema_version == 4:
-            drafts_path = paths.script_review_drafts(episode)
-            if not drafts_path.is_file():
-                return None
-            drafts_bytes = drafts_path.read_bytes()
-            if hashlib.sha256(drafts_bytes).hexdigest() != validated.drafts_sha256:
-                return None
-            validated.bind_scripts(
-                Script.model_validate_json(script_bytes), json.loads(drafts_bytes),
-            )
-        return report
+        data = report.model_dump(exclude={"script_sha256", "drafts_sha256", "rounds"})
+        data.update({key: drafts[key] for key in ("before", "candidate", "final")})
+        data["rounds"] = [
+            {**round_.model_dump(), "candidate": row["candidate"]}
+            for round_, row in zip(report.rounds, drafts["rounds"], strict=True)
+        ]
+        return accepted_repair_beat_ids(ReviewRun.model_validate(data))
     except (OSError, ValueError):
         return None
 
@@ -822,6 +852,9 @@ async def run_script(
         script, warnings = await generate_script(
             cfg, track, report, provider, reporter=reporter, glossary=glossary, usage=usage,
             review_runs=review_runs,
+            source_duration=_source_duration(
+                cfg, next(e for e in cfg.episodes if e.number == episode),
+            ),
             **({"reviewer": reviewer} if reviewer is not None else {}),
             **({"character_context": character_graph.context}
                if character_graph.context is not None else {}),
@@ -926,14 +959,119 @@ async def run_script(
     return script, warnings
 
 
+def _docgen_event_context(
+    cfg: ProjectConfig, paths: Paths, script: Script, episode: int,
+) -> EventContext:
+    """Only target-episode evidence; absent or invalid assets remain unknown."""
+    track = None
+    path = paths.dialogue(episode)
+    try:
+        if path.is_file():
+            loaded = DialogueTrack.model_validate_json(path.read_text(encoding="utf-8"))
+            if loaded.episode == episode:
+                track = loaded
+    except (OSError, ValueError):
+        pass
+    source = next((ep for ep in cfg.episodes if ep.number == episode), None)
+    duration = _source_duration(cfg, source) if source is not None else None
+    return EventContext(track, duration, _load_event_repair_beats(paths, episode))
+
+
+def _docgen_inputs(
+    cfg: ProjectConfig, paths: Paths, episode: int, script: Script,
+) -> list[Path]:
+    """Keep the legacy dependency branch exactly script-only."""
+    inputs = [paths.script(episode)]
+    if not script.events:
+        return inputs
+    inputs.append(paths.dialogue(episode))
+    source = next((ep for ep in cfg.episodes if ep.number == episode), None)
+    if source is not None:
+        try:
+            inputs.append(cfg.video_path(source))
+        except ValueError:
+            pass
+    inputs.extend([paths.script_review(episode), paths.script_review_drafts(episode)])
+    return inputs
+
+
+def _docgen_event_fingerprint(inputs: list[Path]) -> dict[str, str | None]:
+    """Canonical paths and streaming SHA-256; never read FIFO/nonregular inputs.
+
+    Full source-video reads are intentional: size/mtime cannot detect same-mtime
+    edits. Missing or unreadable inputs are recorded, not silently discarded.
+    """
+    identity: dict[str, str | None] = {}
+    for path in inputs:
+        key = str(path.resolve())
+        identity[key] = None
+        try:
+            if path.is_file():
+                with path.open("rb", encoding=None) as stream:
+                    identity[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError:
+            pass
+    return identity
+
+
+def _docgen_event_receipt(paths: Paths, episode: int) -> Path:
+    return paths.root / ".config" / f"E{episode:02d}.docgen-events.done"
+
+
+def _docgen_output_fingerprint(outputs: list[Path]) -> dict[str, str]:
+    """Mandatory outputs require actual byte identities, never stable unknowns."""
+    identity = _docgen_event_fingerprint(outputs)
+    verified: dict[str, str] = {}
+    for path, digest in identity.items():
+        if digest is None:
+            raise OSError(f"无法验证 docgen 输出摘要：{path}")
+        verified[path] = digest
+    return verified
+
+
+def _docgen_events_fresh(outputs: list[Path], inputs: list[Path], receipt: Path) -> bool:
+    """A receipt is freshness evidence only, never repair attribution."""
+    if not receipt.is_file() or not all(path.is_file() for path in outputs):
+        return False
+    if not _is_fresh(outputs, inputs):
+        return False
+    try:
+        recorded = json.loads(receipt.read_text(encoding="utf-8"))
+        output_identity = _docgen_output_fingerprint(outputs)
+    except (OSError, ValueError):
+        return False
+    return recorded == {
+        "inputs": _docgen_event_fingerprint(inputs),
+        "outputs": output_identity,
+    }
+
+
 def run_docgen(cfg: ProjectConfig, episode: int) -> Script:
     paths = Paths(cfg.root)
     script_path = paths.script(episode)
     if not script_path.exists():
         raise FileNotFoundError(f"缺少剧本 {script_path}，请先跑 script 阶段")
     script = Script.model_validate_json(script_path.read_text(encoding="utf-8"))
-    _write_text(paths.table(episode), render_table(script))
+    identity = None
+    if script.events:
+        receipt = _docgen_event_receipt(paths, episode)
+        # Invalidate before context/probe/output work, including direct callers.
+        atomic.write_text(receipt, "")
+        inputs = [config_slices.slice_path(cfg.root, "docgen", episode),
+                  *_docgen_inputs(cfg, paths, episode, script)]
+        identity = _docgen_event_fingerprint(inputs)
+        context = _docgen_event_context(cfg, paths, script, episode)
+        table = render_table(script, event_context=context)
+    else:
+        table = render_table(script)
+    _write_text(paths.table(episode), table)
     _write_text(paths.narration(episode), render_narration(script))
+    if identity is not None:
+        # Independent atomic files, not a multi-file transaction. Publish last.
+        atomic.write_text(receipt, json.dumps({
+            "inputs": identity,
+            "outputs": _docgen_output_fingerprint([paths.table(episode), paths.narration(episode)]),
+        }, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
     return script
 
 
@@ -1886,7 +2024,26 @@ async def run_pipeline(
 
             if "docgen" in wanted:
                 outputs = [paths.table(number), paths.narration(number)]
-                if force or not is_fresh("docgen", number, outputs, [paths.script(number)]):
+                # Read just this Script to select the exact legacy/event branch.
+                script_path = paths.script(number)
+                docgen_script = (
+                    Script.model_validate_json(script_path.read_text(encoding="utf-8"))
+                    if script_path.is_file() else None
+                )
+                inputs = (
+                    _docgen_inputs(cfg, paths, number, docgen_script)
+                    if docgen_script is not None else [script_path]
+                )
+                fresh = False
+                if not force:
+                    fresh = is_fresh("docgen", number, outputs, inputs)
+                    if fresh and docgen_script is not None and docgen_script.events:
+                        fresh = _docgen_events_fresh(
+                            outputs,
+                            [config_slices.slice_path(cfg.root, "docgen", number), *inputs],
+                            _docgen_event_receipt(paths, number),
+                        )
+                if not fresh:
                     reporter.stage_start("docgen")
                     run_docgen(cfg, episode=number)
                     reporter.stage_done("docgen")

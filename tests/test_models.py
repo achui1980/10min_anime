@@ -116,6 +116,120 @@ def test_llm_script_schema_has_no_computed_fields():
     assert "beats" in schema["properties"]
 
 
+@pytest.fixture
+def event_data():
+    return {
+        "id": "e1",
+        "episode": 2,
+        "summary": "侍从说明自己的身份",
+        "reasons": ["plot", "reveal", "relationship", "emotion", "comedy"],
+        "priority": "must",
+        "priority_reason": "为后续关系提供前因",
+        "understanding_start": 7.12,
+        "understanding_end": 14.0,
+        "evidence_lines": [1, 2],
+        "context_note": "保留身份说明",
+        "visual_pending": ["确认对方的反应"],
+        "beat_ids": ["b1"],
+        "omission_reason": "",
+    }
+
+
+def test_script_without_events_is_compatible():
+    path = Path(__file__).parent / "fixtures/akujo_e02.script.json"
+    script = Script.model_validate_json(path.read_text(encoding="utf-8"))
+    assert script.beats
+    assert script.events == []
+
+
+def test_llm_requires_events():
+    with pytest.raises(ValidationError) as exc:
+        LLMScript.model_validate({"beats": []})
+    assert any(err["loc"] == ("events",) and err["type"] == "missing"
+               for err in exc.value.errors())
+
+
+def test_event_schema_requires_events_in_llm_json_schema():
+    schema = LLMScript.model_json_schema()
+    assert "events" in schema["required"]
+    event_schema = schema["$defs"]["ScriptEvent"]
+    assert set(event_schema["required"]) == {
+        "id", "episode", "summary", "reasons", "priority", "priority_reason",
+        "understanding_start", "understanding_end", "evidence_lines", "context_note",
+        "visual_pending", "beat_ids", "omission_reason",
+    }
+
+
+@pytest.mark.parametrize("field,value", [
+    ("id", ""), ("id", " \n"), ("id", 1),
+    ("summary", ""), ("summary", "  "),
+    ("priority_reason", ""), ("priority_reason", "  "),
+    ("reasons", []), ("reasons", ["score"]), ("reasons", [True]),
+    ("priority", "required"),
+    ("episode", True), ("episode", "2"), ("episode", 2.0),
+    ("evidence_lines", [True]), ("evidence_lines", ["1"]), ("evidence_lines", [1.0]),
+    ("beat_ids", [""]), ("beat_ids", ["  "]), ("beat_ids", [1]),
+    ("context_note", None), ("visual_pending", [1]), ("omission_reason", None),
+    *[(field, value) for field in ("understanding_start", "understanding_end")
+      for value in (float("nan"), float("inf"), float("-inf"))],
+])
+def test_event_schema_rejects_invalid_structure(event_data, field, value):
+    from tenmin.models import ScriptEvent
+
+    with pytest.raises(ValidationError) as exc:
+        ScriptEvent.model_validate(event_data | {field: value})
+    assert exc.value.errors()[0]["loc"][0] == field
+
+
+@pytest.mark.parametrize("field", [
+    "id", "episode", "summary", "reasons", "priority", "priority_reason",
+    "understanding_start", "understanding_end", "evidence_lines", "context_note",
+    "visual_pending", "beat_ids", "omission_reason",
+])
+def test_event_schema_requires_every_field(event_data, field):
+    from tenmin.models import ScriptEvent
+
+    del event_data[field]
+    with pytest.raises(ValidationError) as exc:
+        ScriptEvent.model_validate(event_data)
+    assert exc.value.errors()[0]["loc"] == (field,)
+    assert exc.value.errors()[0]["type"] == "missing"
+
+
+@pytest.mark.parametrize("model", [Script, LLMScript])
+def test_event_schema_rejects_duplicate_ids(event_data, model):
+    payload = {"events": [event_data, event_data.copy()], "beats": []}
+    if model is Script:
+        payload["show"] = "剧名"
+    with pytest.raises(ValidationError, match="event id 重复"):
+        model.model_validate(payload)
+
+
+def test_event_schema_preserves_diagnostic_inputs(event_data):
+    from tenmin.models import ScriptEvent
+
+    # 有限但非法的区间、空证据及矛盾关联留给语义诊断，不在 schema 里修正或删除。
+    payload = event_data | {
+        "episode": -1, "understanding_start": 10.0, "understanding_end": -1.0,
+        "evidence_lines": [0, -1, 999], "priority": "omit",
+        "beat_ids": ["b1", "b1"], "context_note": "", "visual_pending": [],
+        "omission_reason": "仍保留原始矛盾",
+    }
+    event = ScriptEvent.model_validate(payload)
+    assert event.model_dump() == payload
+    empty = event_data | {"evidence_lines": [], "beat_ids": [], "context_note": "",
+                          "visual_pending": [], "omission_reason": ""}
+    assert ScriptEvent.model_validate(empty).model_dump() == empty
+
+
+def test_event_schema_forbids_unknown_fields(event_data):
+    from tenmin.models import ScriptEvent
+
+    with pytest.raises(ValidationError) as exc:
+        ScriptEvent.model_validate(event_data | {"summary_typo": "x"})
+    assert exc.value.errors()[0]["type"] == "extra_forbidden"
+
+
 # --- Hold / SfxCue 的时间与时长约束 ---
 
 
@@ -184,7 +298,7 @@ def test_llm_script_rejects_duplicate_beat_ids():
         LLMBeat(id="b1", label="阶段一", role="act", narration="乙"),
     ]
     with pytest.raises(ValidationError):
-        LLMScript(beats=beats)
+        LLMScript(beats=beats, events=[])
 
 
 def test_script_accepts_distinct_beat_ids():
@@ -216,7 +330,7 @@ def test_internal_beat_still_allows_blank_narration():
 
 def test_llm_models_forbid_extra_fields():
     with pytest.raises(ValidationError):
-        LLMScript.model_validate({"beats": [], "bogus": 1})
+        LLMScript.model_validate({"beats": [], "events": [], "bogus": 1})
     with pytest.raises(ValidationError):
         LLMClip.model_validate(
             {"episode": 2, "start": 1.0, "end": 2.0, "visual": "画面", "bogus": 1}

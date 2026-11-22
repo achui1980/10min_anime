@@ -1,4 +1,4 @@
-"""Offline shared-context prompts; fixed no-graph bytes captured before integration."""
+"""Offline shared-context prompts; fixed no-graph bytes for the current script contract."""
 
 import hashlib
 
@@ -50,19 +50,20 @@ async def no_context_prompts():
             *(call["user"] for call in provider.calls)]
 
 
-# Captured from the pre-integration production files using prompt_inputs() and
-# review_responses() above. Expected values are literals, never rebuilt at runtime.
+# Event-selection guidance changes initial/followup rules and dialogue positions.
+# The three existing review/repair/recheck hashes remain unchanged.
+# Expectations are captured literals, never rebuilt from production at runtime.
 NO_CONTEXT_SHA256 = (
-    "956a83935847a0a444e1e07100f0a50ff585d86ff3f9fbeb82daebdd7584839a",
-    "74135995e978b64ca072f0fadf46803a7c3d19ddd67dc827484a0d4cfe5b0bc0",
-    "7be1a83ae47786d57ca4451bb0de01762c202ffd83cbb5f3bebd4df45b62d90e",
-    "cc16b8c985fae1f0695eebb3240fa9291d9e991d4c56aea01bc636be03a05fbb",
-    "93e5514862045874cd1f7e541f2349312604e73c2fbd7b4fd4b8a872e2e29892",
+    "48555605a8eae71bff573e5c8645d76d7b8857a6cb6de98bf705bce29f6de982",
+    "2c7c175dd74bd209f3ee676c2f13b85f2b29111fa2ffbad72e6b814abe53586e",
+    "9b3e957f53b0cd39c2f15f822b99049e14b4e56b1f57d71363a34b316226cf5f",
+    "56ae4ebfd657a079253dc848d8f8545816a2d6becc66c23ae1eec78b4abf2541",
+    "33c7d71a5cd0ee6363d1d035a0aa99884dbc4190ee11045e4cc2b017796ff064",
 )
 
 
 @pytest.mark.asyncio
-async def test_no_context_preserves_five_pre_task_prompt_digests():
+async def test_no_context_preserves_five_script_contract_prompt_digests():
     assert tuple(hashlib.sha256(p.encode()).hexdigest()
                  for p in await no_context_prompts()) == NO_CONTEXT_SHA256
 
@@ -82,6 +83,9 @@ def test_character_context_is_shared_before_example():
     assert followup.startswith(prefix)
     assert "### 素材含糊时的自然话术" in first
     for text in (first, followup):
+        assert "事件 evidence_lines 只用 pos" in text
+        assert "clip.anchor_lines 仍用 cue idx" in text
+        assert "cg: 不是对白位置" in text
         assert "本集事件、动作方向、时间线、对白说话者和画面仍须本集证据" in text
         assert "不能因图谱顺带修改其他节点" in text
 
