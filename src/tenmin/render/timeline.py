@@ -1,7 +1,8 @@
 """时间轴重算。全是纯函数。
 
-对齐规则：clip.start 硬（它过了 v1 validate.py 的 anchor 校正，是有据可查的镜头起点），
-clip 时长按 ratio 缩放（clip.end 是 LLM 猜的，只用来算比例）。
+普通基准画面保留 clip.start 的 anchor 起点，时长按配音/clip 比例分配。
+唯一定位且获本节点同集选片授权的原声留白，仅在实际静音窗替换为连续引用源片；
+窗外映射与次序仍来自基准画面，原始剧本和配音不修改。
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 from tenmin.config import DEFAULT_RENDER, RenderConfig
@@ -330,6 +332,124 @@ def _chunk_holds(
     return result
 
 
+@dataclass(frozen=True)
+class _HoldAlignment:
+    """Original chunk identity and the continuous source span for its working silence."""
+
+    chunk_index: int
+    hold_index: int
+    source_start: float
+    source_end: float
+
+
+def _directional_frame_count(seconds: float, fps: float, *, up: bool) -> int:
+    """Round directionally, correcting only integer-adjacent machine roundoff.
+
+    Seconds representation and multiplication can each contribute roundoff;
+    two ULPs of the product cover that noise, not a media-time tolerance.
+    Genuine off-grid values still round in the requested direction.
+    """
+    frames = seconds * fps
+    nearest = round(frames)
+    if abs(frames - nearest) <= 2 * math.ulp(frames):
+        return nearest
+    return math.ceil(frames) if up else math.floor(frames)
+
+
+def _plan_hold_alignments(
+    script: Script, original: VoiceTrack, dialogue: DialogueTrack,
+    source_duration: float, *, frame_rate: float | None, cfg: RenderConfig,
+) -> tuple[dict[int, _HoldAlignment], dict[int, str], list[str]]:
+    """Plan without mutating inputs or using proportionally scaled clip bounds.
+
+    Each quote must fit one valid, same-beat, same-episode selected clip. With
+    known fps, quote bounds round outward and the clip/video intersection rounds
+    inward. Work in frame counts so spare silence also has frame-aligned bounds.
+    Prefer the original silence length (rounded up), then as much spare silence
+    as authorization allows. Start at the quote unless the end forces a shift
+    back. Ties across clips choose the earliest source span deterministically.
+    """
+    from tenmin.script.validate import locate_hold_line
+
+    if frame_rate is not None and (not math.isfinite(frame_rate) or frame_rate <= 0):
+        raise ValueError("帧率必须是有限正数")
+
+    plans: dict[int, _HoldAlignment] = {}
+    rejected: dict[int, str] = {}
+    warnings: list[str] = []
+    identities = _chunk_holds(script, original, cfg)
+    by_id = {beat.id: beat for beat in script.beats}
+    ordered_indices = [i for beat in script.beats for i, chunk in enumerate(original.chunks)
+                       if chunk.beat_id == beat.id]
+    order_ok = ordered_indices == list(range(len(original.chunks)))
+    for i, chunk in enumerate(original.chunks):
+        prefix = f"beat {chunk.beat_id} 留白已撤销："
+        if not math.isfinite(chunk.hold_after):
+            rejected[i] = prefix + "原始留白时长不是有限秒数"
+            continue
+        if chunk.hold_after <= 0:
+            continue
+        owners, error = identities.get(i, ([], "找不到留白身份"))
+        beat = by_id.get(chunk.beat_id)
+        if error or len(owners) != 1 or beat is None:
+            rejected[i] = prefix + (error or "留白身份不唯一")
+            continue
+        if not order_ok:
+            rejected[i] = prefix + "配音 chunk 顺序与时间轴不一致"
+            continue
+        if dialogue.episode != original.episode:
+            rejected[i] = prefix + "对白轨与配音集号不一致"
+            continue
+        hold_index = owners[0]
+        quote = beat.audio.holds[hold_index].quote
+        located = locate_hold_line({dialogue.episode: dialogue}, [original.episode], quote)
+        if located is None:
+            rejected[i] = prefix + f"「{quote}」同集原声无法唯一定位"
+            continue
+        _, line = located
+        if not (math.isfinite(source_duration) and source_duration > 0 and
+                math.isfinite(line.start) and math.isfinite(line.end) and
+                0 <= line.start < line.end <= source_duration):
+            rejected[i] = prefix + f"「{quote}」对白不在真实视频范围内"
+            continue
+
+        quote_start, quote_end = line.start, line.end
+        desired = chunk.hold_after
+        if frame_rate is not None:
+            quote_start = _directional_frame_count(quote_start, frame_rate, up=False)
+            quote_end = _directional_frame_count(quote_end, frame_rate, up=True)
+            desired = _directional_frame_count(desired, frame_rate, up=True)
+        candidates: list[tuple[float, float]] = []
+        for clip in beat.clips:
+            if not (clip.episode == original.episode and
+                    math.isfinite(clip.start) and math.isfinite(clip.end) and
+                    0 <= clip.start < clip.end):
+                continue
+            lo, hi = clip.start, min(clip.end, source_duration)
+            if frame_rate is not None:
+                lo = _directional_frame_count(lo, frame_rate, up=True)
+                hi = _directional_frame_count(hi, frame_rate, up=False)
+            if not (lo <= quote_start < quote_end <= hi):
+                continue
+            length = min(max(desired, quote_end - quote_start), hi - lo)
+            start = min(quote_start, hi - length)
+            candidates.append((start, start + length))
+        if not candidates:
+            rejected[i] = prefix + f"「{quote}」完整对白及帧边界不在本节点同集 clip 授权内"
+            continue
+        start, end = min(candidates, key=lambda span: (-(span[1] - span[0]), span[0]))
+        if frame_rate is not None:
+            start, end = start / frame_rate, end / frame_rate
+        plans[i] = _HoldAlignment(i, hold_index, start, end)
+        seconds = end - start
+        if not math.isclose(seconds, chunk.hold_after, rel_tol=0, abs_tol=1e-9):
+            warnings.append(
+                f"beat {beat.id} 留白「{quote}」时长调整："
+                f"{chunk.hold_after:.3f}s → {seconds:.3f}s（完整对白及授权帧边界）"
+            )
+    return plans, rejected, warnings
+
+
 def _build_once(
     script: Script,
     track: VoiceTrack,
@@ -339,6 +459,7 @@ def _build_once(
     cfg: RenderConfig = DEFAULT_RENDER,
     pause_evidence: dict[int, list[tuple[float, float]]] | None = None,
     segment_episodes: list[int] | None = None,
+    exact_beat_ids: set[str] | None = None,
 ) -> tuple[Timeline, list[str]]:
     """按 beat 逐段重算画面时长，产出成片时间轴。
 
@@ -400,10 +521,28 @@ def _build_once(
         beat_warnings = list(clip_warnings)
         ratio = scale_ratio(audio_seconds, clip_seconds(clips))
         emitted = 0
-        for clip in clips:
+        exact = exact_beat_ids is not None and beat.id in exact_beat_ids
+        beat_picture_start = picture_cursor
+        declared_cursor = 0.0
+        target_cursor = 0.0
+        for clip_index, clip in enumerate(clips):
             source_start = align_to_frame(clip.start, frame_rate)
-            source_end = align_to_frame(source_start + clip.duration * ratio, frame_rate)
+            if exact:
+                # Allocate from cumulative targets, including sub-frame pieces.
+                # MP3 endpoints are real seconds, not a video-frame grid. The
+                # final target closes exactly at the working audio span.
+                declared_cursor += clip.duration
+                target_end = (audio_seconds if clip_index == len(clips) - 1 else
+                              declared_cursor * ratio)
+                source_end = source_start + (target_end - target_cursor)
+                target_cursor = target_end
+            else:
+                source_end = align_to_frame(source_start + clip.duration * ratio, frame_rate)
             if source_end > source_duration:
+                if exact:
+                    raise ValueError(
+                        f"beat {beat.id} 对齐基准画面超出源片长，无法覆盖真实配音跨度"
+                    )
                 message = (
                     f"beat {beat.id} 的 clip {clip.start:.1f}s 延长到 {source_end:.1f}s "
                     f"超出源片长 {source_duration:.1f}s，已钳到片尾"
@@ -421,18 +560,19 @@ def _build_once(
                 beat_warnings.append(message)
                 continue
             length = source_end - source_start
+            picture_end = beat_picture_start + target_cursor if exact else picture_cursor + length
             segments.append(
                 TimelineSegment(
                     beat_id=beat.id,
                     source_start=source_start,
                     source_end=source_end,
                     timeline_start=picture_cursor,
-                    timeline_end=picture_cursor + length,
+                    timeline_end=picture_end,
                 )
             )
             if segment_episodes is not None:
                 segment_episodes.append(clip.episode)
-            picture_cursor += length
+            picture_cursor = picture_end
             emitted += 1
 
         if emitted == 0:
@@ -467,6 +607,93 @@ def _build_once(
         frame_rate=frame_rate,
     )
     return timeline, warnings
+
+
+def _align_hold_segments(
+    timeline: Timeline, segment_episodes: list[int], track: VoiceTrack,
+    alignments: dict[int, _HoldAlignment],
+) -> tuple[Timeline, list[int], dict[int, str]]:
+    """Replace only complete, same-beat silence windows; preserve outside mappings.
+
+    Source spans come from the authorized planner. Output boundaries follow
+    actual MP3 offsets without snapping narration. Failed windows leave their
+    baseline untouched and are removed by the caller before rebuilding.
+    """
+    result = timeline.model_copy(deep=True)
+    episodes = list(segment_episodes)
+    if len(episodes) != len(result.segments):
+        raise ValueError("画面片段与集号 sidecar 数量不一致")
+    rejected: dict[int, str] = {}
+    for index, plan in sorted(alignments.items()):
+        chunk = track.chunks[index]
+        if chunk.hold_after <= 0:
+            continue
+        reason = f"beat {chunk.beat_id} 留白已撤销：静音窗无法完整替换同节点同集画面"
+        if index >= len(timeline.narration_offsets):
+            rejected[index] = reason
+            continue
+        begin = timeline.narration_offsets[index] + chunk.duration
+        end = begin + chunk.hold_after
+        touched = [(seg, ep) for seg, ep in zip(result.segments, episodes, strict=True)
+                   if seg.timeline_start < end and seg.timeline_end > begin]
+        cursor = begin
+        valid = math.isclose(plan.source_end - plan.source_start, chunk.hold_after,
+                             rel_tol=0, abs_tol=1e-9)
+        for seg, ep in touched:
+            lo, hi = max(begin, seg.timeline_start), min(end, seg.timeline_end)
+            valid = valid and ep == track.episode and seg.beat_id == chunk.beat_id
+            valid = valid and math.isclose(lo, cursor, rel_tol=0, abs_tol=1e-9)
+            cursor = hi
+        if not valid or not touched or not math.isclose(cursor, end, rel_tol=0, abs_tol=1e-9):
+            rejected[index] = reason
+            continue
+        played = source_intervals([seg for seg, _ in touched], begin, end)
+        source_cursor = plan.source_start
+        unchanged = True
+        for (lo, hi), (seg, _) in zip(played, touched, strict=True):
+            unchanged = unchanged and math.isclose(lo, source_cursor, rel_tol=0, abs_tol=1e-9)
+            unchanged = unchanged and math.isclose(
+                seg.source_end - seg.source_start, seg.timeline_end - seg.timeline_start,
+                rel_tol=0, abs_tol=1e-9,
+            )
+            source_cursor = hi
+        if unchanged and math.isclose(source_cursor, plan.source_end, rel_tol=0, abs_tol=1e-9):
+            continue
+
+        segments: list[TimelineSegment] = []
+        sidecar: list[int] = []
+        inserted = False
+        for seg, ep in zip(result.segments, episodes, strict=True):
+            if seg.timeline_end <= begin or seg.timeline_start >= end:
+                segments.append(seg)
+                sidecar.append(ep)
+                continue
+            # Clip the original mapping at real silence endpoints; no source
+            # rescaling or rounding outside the replacement is allowed.
+            if seg.timeline_start < begin:
+                lo, hi = source_intervals([seg], seg.timeline_start, begin)[0]
+                segments.append(TimelineSegment(
+                    beat_id=seg.beat_id, source_start=lo, source_end=hi,
+                    timeline_start=seg.timeline_start, timeline_end=begin,
+                ))
+                sidecar.append(ep)
+            if not inserted:
+                segments.append(TimelineSegment(
+                    beat_id=chunk.beat_id, source_start=plan.source_start,
+                    source_end=plan.source_end, timeline_start=begin, timeline_end=end,
+                ))
+                sidecar.append(track.episode)
+                inserted = True
+            if seg.timeline_end > end:
+                lo, hi = source_intervals([seg], end, seg.timeline_end)[0]
+                segments.append(TimelineSegment(
+                    beat_id=seg.beat_id, source_start=lo, source_end=hi,
+                    timeline_start=end, timeline_end=seg.timeline_end,
+                ))
+                sidecar.append(ep)
+        result.segments = segments
+        episodes = sidecar
+    return result, episodes, rejected
 
 
 def _assess_holds(
@@ -548,30 +775,55 @@ def build_timeline(
     cfg: RenderConfig = DEFAULT_RENDER,
     pause_evidence: dict[int, list[tuple[float, float]]] | None = None,
 ) -> tuple[Timeline, list[str]]:
-    """Build a timeline; with dialogue, verify and retract unplayable holds."""
+    """Build a timeline; with dialogue, align and verify authorized silence."""
     if dialogue is None:
         return _build_once(script, track, source_duration, frame_rate=frame_rate,
                            cfg=cfg, pause_evidence=pause_evidence)
     if dialogue.episode != track.episode:
         raise ValueError(f"对白轨集号 {dialogue.episode} 与配音集号 {track.episode} 不一致")
+    plans, planning_rejected, _ = _plan_hold_alignments(
+        script, track, dialogue, source_duration, frame_rate=frame_rate, cfg=cfg,
+    )
     working = track.model_copy(deep=True)
     working_pauses = None if pause_evidence is None else {
         id(copy): pause_evidence.get(id(original), [])
         for original, copy in zip(track.chunks, working.chunks, strict=True)
     }
-    removed: list[str] = []
+    removed = [reason for _, reason in sorted(planning_rejected.items())]
+    for index in planning_rejected:
+        working.chunks[index].hold_after = 0.0
+    for index, plan in plans.items():
+        working.chunks[index].hold_after = plan.source_end - plan.source_start
     for _ in range(1 + sum(c.hold_after > 0 for c in track.chunks)):
         episodes: list[int] = []
         timeline, warnings = _build_once(script, working, source_duration,
                                          frame_rate=frame_rate, cfg=cfg,
-                                         pause_evidence=working_pauses,
-                                         segment_episodes=episodes)
+                                          pause_evidence=working_pauses,
+                                          segment_episodes=episodes,
+                                          exact_beat_ids={working.chunks[i].beat_id for i in plans})
+        timeline, episodes, replacement_rejected = _align_hold_segments(
+            timeline, episodes, working, plans,
+        )
         windows, rejected = _assess_holds(script, track, working, dialogue,
                                           timeline, cfg, episodes)
+        rejected.update(replacement_rejected)
         for index, reason in sorted(rejected.items()):
             working.chunks[index].hold_after = 0.0
+            plans.pop(index, None)
             removed.append(reason)
         if not rejected:
             timeline.hold_windows = windows
-            return timeline, removed + warnings
+            adjusted = []
+            for index, plan in sorted(plans.items()):
+                seconds = plan.source_end - plan.source_start
+                if not math.isclose(seconds, track.chunks[index].hold_after,
+                                    rel_tol=0, abs_tol=1e-9):
+                    beat = next(b for b in script.beats if b.id == working.chunks[index].beat_id)
+                    quote = beat.audio.holds[plan.hold_index].quote
+                    adjusted.append(
+                        f"beat {beat.id} 留白「{quote}」时长调整："
+                        f"{track.chunks[index].hold_after:.3f}s → {seconds:.3f}s"
+                        "（完整对白及授权帧边界）"
+                    )
+            return timeline, removed + adjusted + warnings
     raise ValueError("留白固定点未收敛")

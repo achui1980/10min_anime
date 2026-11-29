@@ -736,6 +736,59 @@ def test_frame_rate_arg_restores_the_exact_rational():
     assert frame_rate_arg(25.0) == "25"
 
 
+@pytest.mark.parametrize("pts", [[0, 40, 80], [0, 41, 83], [0, 200, 400], [0, 40, 40], []])
+def test_hold_frame_clock_requires_decoded_spacing_not_nominal_metadata(monkeypatch, pts):
+    from tenmin.render import video as video_module
+    from tenmin.render.ffmpeg import FFmpegError
+
+    log = "config in time_base: 1/1000, frame_rate: 25/1\n" + "\n".join(
+        f"n: {i} pts: {p} pts_time: {p / 1000}" for i, p in enumerate(pts))
+    monkeypatch.setattr(video_module, "run", lambda *_a, **_k: log)
+    if pts == [0, 40, 80]:
+        video_module._require_cfr(Path("source.mp4"), 25, ffmpeg="ffmpeg")
+    elif pts == [0, 41, 83]:
+        # Alternating integer timebase ticks represent rational CFR, not drops.
+        video_module._require_cfr(Path("source.mp4"), 24, ffmpeg="ffmpeg")
+    else:
+        with pytest.raises(FFmpegError, match=r"CFR|变帧率"):
+            video_module._require_cfr(Path("source.mp4"), 25, ffmpeg="ffmpeg")
+
+
+def test_cfr_check_scopes_actual_consumed_spans_not_unrelated_tail(monkeypatch):
+    from tenmin.render import video as video_module
+    from tenmin.render.ffmpeg import FFmpegError
+
+    pts = [0, 40, 80, 120, 160, 200, 400, 600]
+    log = "config in time_base: 1/1000, frame_rate: 25/1\n" + "\n".join(
+        f"n: {i} pts: {p}" for i, p in enumerate(pts))
+    monkeypatch.setattr(video_module, "run", lambda *_a, **_k: log)
+    video_module._require_cfr(Path("source.mp4"), 25, ffmpeg="ffmpeg", spans=[(.04, .12)])
+    with pytest.raises(FFmpegError, match="CFR"):
+        video_module._require_cfr(Path("source.mp4"), 25, ffmpeg="ffmpeg", spans=[(.4, .6)])
+
+
+@pytest.mark.parametrize(("pts", "span", "valid"), [
+    ([0, 40, 1000, 1040], (0, .4), False),
+    ([0, 40], (0, .4), False),
+    ([0, 200, 240, 280], (.12, .28), False),
+    ([0, 40, 80, 120], (0, .16), True),
+    ([0, 40, 80, 120], (.013, .15), True),
+    ([0, 40, 80, 120], (.013, .19), False),
+])
+def test_cfr_guard_checks_boundary_gaps_and_final_frame_coverage(monkeypatch, pts, span, valid):
+    from tenmin.render import video as video_module
+    from tenmin.render.ffmpeg import FFmpegError
+
+    log = "config in time_base: 1/1000, frame_rate: 25/1\n" + "\n".join(
+        f"n: {i} pts: {p}" for i, p in enumerate(pts))
+    monkeypatch.setattr(video_module, "run", lambda *_a, **_k: log)
+    if valid:
+        video_module._require_cfr(Path("source.mp4"), 25, ffmpeg="ffmpeg", spans=[span])
+    else:
+        with pytest.raises(FFmpegError):
+            video_module._require_cfr(Path("source.mp4"), 25, ffmpeg="ffmpeg", spans=[span])
+
+
 def test_render_video_progress_total_is_the_timeline_output_length(tmp_path, monkeypatch):
     """进度分母 = Timeline.output_seconds，跟混音那边同源（两份真相已经收敛）。"""
     from tenmin.render import video as video_module

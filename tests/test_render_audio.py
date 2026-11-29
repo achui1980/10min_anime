@@ -844,6 +844,36 @@ def test_audio_delays_follow_final_timeline_not_original_voice_hold_after(tmp_pa
     assert "adelay=delays=8000" in graph and "adelay=delays=18000" in graph
 
 
+@pytest.mark.parametrize("corrupt", [None, "source", "narration"])
+def test_aligned_extended_windows_are_independently_checked_with_original_voice(tmp_path, corrupt):
+    from tenmin.render.audio import _valid_hold_windows
+    from tenmin.render.timeline import build_timeline
+
+    from .test_render_hold_alignment_media import alignment_fixture
+
+    script, voice, dialogue = alignment_fixture()
+    before = voice.model_dump_json()
+    timeline, _ = build_timeline(script, voice, 8, dialogue=dialogue, frame_rate=25)
+    assert len(timeline.hold_windows) == 2
+    if corrupt == "source":
+        segment = next(s for s in timeline.segments if s.timeline_start == 1.013)
+        segment.source_start += 3
+        segment.source_end += 3
+    elif corrupt == "narration":
+        timeline.narration_offsets[1] = timeline.hold_windows[0].end - .1
+    kept, warnings = _valid_hold_windows(timeline, voice)
+    expected = {None: [0, 1], "source": [1], "narration": []}[corrupt]
+    assert [i for i, _ in kept] == expected
+    assert len(warnings) == 2 - len(expected)
+    if corrupt is None:
+        assert timeline.narration_offsets == pytest.approx([0, 2.213, 3.830])
+        args = build(tmp_path, timeline=timeline, track=voice, hold_gains={0: -3, 1: 3})
+        graph = args[args.index("-filter_complex") + 1]
+        assert "adelay=delays=2213" in graph and "adelay=delays=3830" in graph
+        assert "[holdbalanced]" in graph
+    assert voice.model_dump_json() == before
+
+
 # --- 留白窗单独增益的响度决策 -----------------------------------------------
 # _valid_hold_windows 只判「这个窗口可信不可信」，不判「该不该调音量、调多少」。
 # gain_for_window 是后半段：拿一对实测响度（留白窗原声 / 旁白参考）决定调多少 dB，
