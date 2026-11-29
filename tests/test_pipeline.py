@@ -1149,6 +1149,10 @@ def _stub_mix_audio_ffmpeg(
     monkeypatch.setattr("tenmin.render.audio.run_with_progress", fake_run_with_progress)
     monkeypatch.setattr("tenmin.render.audio.run", _fake_ffmpeg_meter)
     monkeypatch.setattr("tenmin.render.audio.probe_duration", fake_probe_duration)
+    # These orchestration fixtures contain empty media shells and already fake
+    # decoding/encoding. CFR PTS acquisition is another media IO boundary;
+    # actual prerequisite rejection and CFR decoding run in the media tests.
+    monkeypatch.setattr("tenmin.render.video._require_cfr", lambda *_a, **_k: None)
 
 
 def render_script() -> Script:

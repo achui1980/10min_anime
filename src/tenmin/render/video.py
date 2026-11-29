@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Sequence
 from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
 
 from tenmin.atomic import atomic_path
@@ -16,10 +19,13 @@ from tenmin.mask import DEFAULT_SIGMA, MaskRange, blur_filter
 from tenmin.models import Timeline
 from tenmin.progress import NullProgressReporter, ProgressReporter, percent_reporter
 from tenmin.render.ffmpeg import (
+    FFmpegError,
     escape_filter_arg,
     escape_filter_path,
+    run,
     run_with_progress,
 )
+from tenmin.render.timeline import _directional_frame_count
 
 # 全部从 config 的默认值派生。WIDTH/HEIGHT 尤其重要：它必须跟
 # render/subtitles.py 的 PlayResX/Y 同源，否则烧上去的字幕会被静默缩放。
@@ -46,6 +52,62 @@ PIX_FMT = "yuv420p"
 # 0.5 秒的代价实测为零：真实 E02（23 段）用 0 / 0.5 / 2.0 三种余量跑完整渲染，
 # 产物 md5 全部相同，耗时 23.24 / 23.55 / 23.87 秒（都在噪声内）。
 SEEK_MARGIN_SECONDS = 0.5
+
+
+def _require_cfr(
+    video: Path, frame_rate: float, *, ffmpeg: str,
+    spans: Sequence[tuple[float, float]] | None = None,
+    required_counts: Sequence[int] | None = None,
+) -> None:
+    """Verify decoded PTS spacing, not nominal/average stream metadata.
+
+    A frame-count clock is safe only for actual CFR at the requested rate.
+    Decode without fps conversion; integer PTS avoids rounded showinfo pts_time.
+    One timebase tick permits rational-rate timestamp quantization, not drops.
+    """
+    if not math.isfinite(frame_rate) or frame_rate <= 0:
+        raise FFmpegError("留白帧计数渲染需要有限正数 CFR 帧率")
+    log = run(["-hide_banner", "-i", str(video), "-map", "0:v:0", "-an",
+               "-vf", "showinfo", "-fps_mode", "passthrough", "-f", "null", "-"],
+              ffmpeg=ffmpeg)
+    base = re.search(r"config in time_base:\s*(\d+)/(\d+)", log)
+    pts = [int(p) for p in re.findall(r"\bn:\s*\d+\s+pts:\s*(-?\d+)", log)]
+    if base is None or len(pts) < 2:
+        raise FFmpegError("无法验证源视频 CFR 时间戳，拒绝留白帧计数渲染")
+    tick = Fraction(int(base[1]), int(base[2]))
+    period = 1 / Fraction(frame_rate).limit_denominator(1_000_000)
+    # Only consumed spans need CFR; damaged PTS in unrelated source sections
+    # must not block a normal edit. Include one preceding/following frame so
+    # a sparse span with just one selected frame cannot pass vacuously.
+    times = [p * tick for p in pts]
+    if spans is None:
+        spans = [(float(times[0]), float(times[-1] + period))]
+    if required_counts is None:
+        required_counts = [
+            _directional_frame_count(hi, frame_rate, up=True) -
+            _directional_frame_count(lo, frame_rate, up=True) for lo, hi in spans]
+    for (lo, hi), count in zip(spans, required_counts, strict=True):
+        if count <= 0:
+            continue  # This fragment is also omitted by the renderer.
+        start = Fraction(f"{lo:.9f}")  # Match the emitted trim parameter.
+        end = Fraction(f"{hi:.9f}")
+        first = next((i for i, t in enumerate(times) if t >= start), len(pts))
+        after = next((i for i in range(first, len(pts)) if times[i] >= end), len(pts))
+        # Include actual neighboring frames by index, even if a gap puts them
+        # far outside the numeric span. Never infer full coverage from a prefix.
+        consumed_end = first + count
+        scope = pts[max(0, first - 1):min(len(pts), max(after + 1, consumed_end))]
+        # One rational clock for the entire consumed sequence. Each phase
+        # residual must fit the same single-tick-wide quantization band;
+        # granting a new tick on every edge admits drift that later returns.
+        phases = [p * tick - i * period for i, p in enumerate(scope)]
+        bad_spacing = (any(b <= a for a, b in pairwise(scope)) or
+                       (bool(phases) and max(phases) - min(phases) > tick))
+        if (first == len(pts) or consumed_end > len(pts) or bad_spacing or
+                times[first] - start > period + tick or
+                (consumed_end <= len(pts) and times[consumed_end - 1] >= end + period + tick) or
+                (after == len(pts) and times[-1] + period + tick < end)):
+            raise FFmpegError("选用源片段变帧率或可用 CFR 帧数不足，拒绝留白帧计数渲染")
 
 
 def segment_input_args(video: Path, source_start: float, source_end: float) -> list[str]:
@@ -140,17 +202,36 @@ def build_render_args(
         raise ValueError("timeline 里没有任何 segment，无法渲染")
 
     parts: list[str] = []
+    frame_locked = bool(timeline.hold_windows) and frame_rate is not None
+    labels = []
     for index, segment in enumerate(timeline.segments):
         # trim 用的仍然是原片时间戳（靠 -copyts 保住），所以这两个数字与「满长度
         # 输入」时代一模一样。format=yuv420p 显式写出来是为了 concat 前两路
         # （正片与片尾卡）格式确定：ffmpeg 的格式协商结果**跟图的形状有关**，
         # 不该靠它现场猜（实测加上之后产物 md5 逐字节不变）。
+        if frame_locked:
+            # Silence boundaries follow real MP3 seconds. Independently trimming
+            # each split rounds every length up, shifting later quotes by several
+            # frames. Allocate frames from cumulative output boundaries instead.
+            # A sub-frame outside piece may own no output frame; do not freeze it.
+            count = (_directional_frame_count(segment.timeline_end, frame_rate, up=True) -
+                     _directional_frame_count(segment.timeline_start, frame_rate, up=True))
+            if count <= 0:
+                continue
+            trim = (f"trim=start={segment.source_start:.9f},trim=end_frame={count},"
+                    f"setpts=N/({frame_rate_arg(frame_rate)}*TB)")
+        else:
+            trim = (f"trim=start={segment.source_start:.3f}:end={segment.source_end:.3f},"
+                    "setpts=PTS-STARTPTS")
         parts.append(
-            f"[{index}:v]trim=start={segment.source_start:.3f}:end={segment.source_end:.3f},"
-            f"setpts=PTS-STARTPTS,scale={width}:{height},setsar=1,format={PIX_FMT}[v{index}]"
+            f"[{index}:v]{trim},scale={width}:{height},setsar=1,format={PIX_FMT}[v{index}]"
         )
-    labels = "".join(f"[v{i}]" for i in range(len(timeline.segments)))
-    parts.append(f"{labels}concat=n={len(timeline.segments)}:v=1:a=0[vcat]")
+        labels.append(f"[v{index}]")
+    # concat derives each segment's duration from its last frame. Single-frame
+    # fragments can contribute zero PTS duration; rebuild the final CFR clock
+    # from the allocated frame count, never from a sum of per-piece durations.
+    clock = f",setpts=N/({frame_rate_arg(frame_rate)}*TB)" if frame_locked else ""
+    parts.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{clock}[vcat]")
     if mask_ranges:
         # 模糊插在 concat 之后、subtitles 之前 —— 这是整套功能的要害：
         # - concat 的输出 PTS 从 0 开始，所以 enable 表达式里的 t 就是**成片时间轴**，
@@ -292,6 +373,14 @@ def render_video(
     # 进度分母跟产物长度同源（Timeline.output_seconds 是唯一定义），否则百分比会
     # 停在 99% 或提前撞 100%。
     total_seconds = timeline.output_seconds(outro_seconds)
+
+    if timeline.hold_windows and frame_rate is not None:
+        _require_cfr(video, frame_rate, ffmpeg=ffmpeg,
+                     spans=[(s.source_start, s.source_end) for s in timeline.segments],
+                     required_counts=[
+                         _directional_frame_count(s.timeline_end, frame_rate, up=True) -
+                         _directional_frame_count(s.timeline_start, frame_rate, up=True)
+                         for s in timeline.segments])
 
     with atomic_path(out_path) as part:
         args = build_render_args(
