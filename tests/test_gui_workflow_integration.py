@@ -126,6 +126,117 @@ def test_project_settings_form_loads_and_saves(tmp_path, qtbot):
     assert "target_seconds: 300  # keep" in record.project_file.read_text()
 
 
+def test_gui_application_workflow_smoke(tmp_path, qtbot, monkeypatch):
+    import tenmin.gui.pipeline_controller as pipeline_module
+    from tenmin.gui.main_window import MainWindow
+    from tenmin.pipeline import Paths
+
+    window = MainWindow(work_dir=tmp_path / "work")
+    qtbot.addWidget(window)
+    window.show()
+    assert window.project_list.count() == 0
+
+    def create_project(wizard):
+        wizard.slug_edit.setText("smoke-show")
+        wizard.show_edit.setText("Smoke Show")
+        wizard.accept()
+        return wizard.result()
+
+    monkeypatch.setattr("tenmin.gui.main_window.ProjectWizard.exec", create_project)
+    window.project_list.create_button.click()
+
+    assert window.project_list.count() == 1
+    record = window._record
+    assert record is not None
+    assert record.slug == "smoke-show"
+    assert window.config_form is not None
+
+    video = tmp_path / "empty-source.mkv"
+    srt = tmp_path / "empty-source.srt"
+    video.touch()
+    srt.write_text("", encoding="utf-8")
+
+    def register_episode(dialog):
+        dialog.number_edit.setValue(2)
+        dialog.video_edit.setText(str(video))
+        dialog.srt_edit.setText(str(srt))
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr("tenmin.gui.main_window.EpisodeDialog.exec", register_episode)
+    window.add_episode_button.click()
+    config = load_project(record.project_file)
+    assert [(episode.number, episode.video) for episode in config.episodes] == [
+        (2, video)
+    ]
+    assert len(window.episode_cards) == 1
+    assert "第 02 集" in window.episode_cards[0].title_label.text()
+    assert not window.episode_cards[0].mp4_button.isEnabled()
+    assert window.run_panel.episode_combo.currentData() == 2
+
+    form = window.config_form
+    assert form is not None
+    form.model_edit.setText("smoke-model")
+    with qtbot.waitSignal(form.saved):
+        form.save_button.click()
+    assert load_project(record.project_file).llm.model == "smoke-model"
+
+    paths = Paths(record.project_file.parent)
+    calls = 0
+    entered = threading.Event()
+    release = threading.Event()
+
+    async def fake_pipeline(cfg, _provider, **kwargs):
+        nonlocal calls
+        calls += 1
+        reporter = kwargs["reporter"]
+        reporter.stage_start("render")
+        reporter.substep("render", 1, 2, "生成假视频")
+        if calls == 1:
+            entered.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+        elif calls == 2:
+            raise ValueError("模拟渲染失败")
+        artifact = Paths(cfg.root).video(2)
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_bytes(b"fake video")
+        reporter.stage_done("render")
+        return []
+
+    monkeypatch.setattr(pipeline_module, "run_pipeline", fake_pipeline)
+    for stage, checkbox in window.run_panel.stage_checkboxes.items():
+        checkbox.setChecked(stage == "render")
+    window.run_panel.start_button.click()
+    qtbot.waitUntil(entered.is_set)
+    qtbot.waitUntil(
+        lambda: "运行中：render" in window.episode_cards[0].state_label.text()
+    )
+    assert not window.run_panel.start_button.isEnabled()
+    assert "render 1/2：生成假视频" in window.log_panel.recent_text.toPlainText()
+
+    with qtbot.waitSignal(window.controller.succeeded, timeout=5000):
+        release.set()
+    qtbot.waitUntil(lambda: not window.controller.workers_pending)
+    assert "成功" in window.episode_cards[0].state_label.text()
+    assert paths.video(2).read_bytes() == b"fake video"
+    assert window.episode_cards[0].mp4_button.isEnabled()
+    assert window.run_panel.start_button.isEnabled()
+
+    with qtbot.waitSignal(window.controller.failed, timeout=5000):
+        window.run_panel.start_button.click()
+    qtbot.waitUntil(lambda: not window.controller.workers_pending)
+    assert "失败" in window.episode_cards[0].state_label.text()
+    assert "模拟渲染失败" in window.episode_cards[0].error_label.text()
+    assert window.run_panel.start_button.isEnabled()
+
+    with qtbot.waitSignal(window.controller.succeeded, timeout=5000):
+        window.run_panel.start_button.click()
+    qtbot.waitUntil(lambda: not window.controller.workers_pending)
+    assert "成功" in window.episode_cards[0].state_label.text()
+    assert window.episode_cards[0].mp4_button.isEnabled()
+
+
 def test_import_preview_worker_runs_async_planning_off_ui_thread(tmp_path, qtbot, monkeypatch):
     window, record = project_window(tmp_path, qtbot)
     plan = plan_for(tmp_path)
