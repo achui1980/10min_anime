@@ -2,7 +2,7 @@ import asyncio
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QThreadPool, QTimer
 from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
 from tenmin.config import load_project
@@ -131,6 +131,8 @@ def test_gui_application_workflow_smoke(tmp_path, qtbot, monkeypatch):
     from tenmin.gui.main_window import MainWindow
     from tenmin.pipeline import Paths
 
+    pool = QThreadPool()
+    monkeypatch.setattr(pipeline_module, "default_pool", lambda: pool)
     window = MainWindow(work_dir=tmp_path / "work")
     qtbot.addWidget(window)
     window.show()
@@ -207,34 +209,43 @@ def test_gui_application_workflow_smoke(tmp_path, qtbot, monkeypatch):
     monkeypatch.setattr(pipeline_module, "run_pipeline", fake_pipeline)
     for stage, checkbox in window.run_panel.stage_checkboxes.items():
         checkbox.setChecked(stage == "render")
-    window.run_panel.start_button.click()
-    qtbot.waitUntil(entered.is_set)
-    qtbot.waitUntil(
-        lambda: "运行中：render" in window.episode_cards[0].state_label.text()
-    )
-    assert not window.run_panel.start_button.isEnabled()
-    assert "render 1/2：生成假视频" in window.log_panel.recent_text.toPlainText()
+    try:
+        window.run_panel.start_button.click()
+        qtbot.waitUntil(entered.is_set)
+        qtbot.waitUntil(
+            lambda: "运行中：render" in window.episode_cards[0].state_label.text()
+        )
+        assert not window.run_panel.start_button.isEnabled()
+        assert "render 1/2：生成假视频" in window.log_panel.recent_text.toPlainText()
 
-    with qtbot.waitSignal(window.controller.succeeded, timeout=5000):
+        with qtbot.waitSignal(window.controller.succeeded, timeout=5000):
+            release.set()
+        qtbot.waitUntil(lambda: not window.controller.workers_pending)
+        assert "成功" in window.episode_cards[0].state_label.text()
+        assert paths.video(2).read_bytes() == b"fake video"
+        assert window.episode_cards[0].mp4_button.isEnabled()
+        assert window.run_panel.start_button.isEnabled()
+
+        with qtbot.waitSignal(window.controller.failed, timeout=5000):
+            window.run_panel.start_button.click()
+        qtbot.waitUntil(lambda: not window.controller.workers_pending)
+        assert "失败" in window.episode_cards[0].state_label.text()
+        assert "模拟渲染失败" in window.episode_cards[0].error_label.text()
+        assert window.run_panel.start_button.isEnabled()
+
+        with qtbot.waitSignal(window.controller.succeeded, timeout=5000):
+            window.run_panel.start_button.click()
+        qtbot.waitUntil(lambda: not window.controller.workers_pending)
+        assert "成功" in window.episode_cards[0].state_label.text()
+        assert window.episode_cards[0].mp4_button.isEnabled()
+    finally:
         release.set()
-    qtbot.waitUntil(lambda: not window.controller.workers_pending)
-    assert "成功" in window.episode_cards[0].state_label.text()
-    assert paths.video(2).read_bytes() == b"fake video"
-    assert window.episode_cards[0].mp4_button.isEnabled()
-    assert window.run_panel.start_button.isEnabled()
-
-    with qtbot.waitSignal(window.controller.failed, timeout=5000):
-        window.run_panel.start_button.click()
-    qtbot.waitUntil(lambda: not window.controller.workers_pending)
-    assert "失败" in window.episode_cards[0].state_label.text()
-    assert "模拟渲染失败" in window.episode_cards[0].error_label.text()
-    assert window.run_panel.start_button.isEnabled()
-
-    with qtbot.waitSignal(window.controller.succeeded, timeout=5000):
-        window.run_panel.start_button.click()
-    qtbot.waitUntil(lambda: not window.controller.workers_pending)
-    assert "成功" in window.episode_cards[0].state_label.text()
-    assert window.episode_cards[0].mp4_button.isEnabled()
+        pool.waitForDone()
+        qtbot.waitUntil(
+            lambda: not window.controller.running and not window.controller.workers_pending,
+            timeout=5000,
+        )
+        window.close()
 
 
 def test_import_preview_worker_runs_async_planning_off_ui_thread(tmp_path, qtbot, monkeypatch):
