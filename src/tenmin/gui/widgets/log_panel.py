@@ -7,6 +7,14 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 
+def _without_terminator(text: str) -> str:
+    if text.endswith("\r\n"):
+        return text[:-2]
+    if text.endswith(("\n", "\r")):
+        return text[:-1]
+    return text
+
+
 class LogPanel(QWidget):
     error_occurred = Signal(str)
 
@@ -32,29 +40,30 @@ class LogPanel(QWidget):
         layout.addWidget(self.expand_button)
         layout.addWidget(self.full_text)
         try:
-            text = self.log_path.read_text(encoding="utf-8")
+            with self.log_path.open("r", encoding="utf-8", newline="") as stream:
+                text = stream.read()
         except FileNotFoundError:
             text = ""
-        lines = text.splitlines()
-        self._has_lines = bool(lines)
-        self._needs_separator = bool(text) and not text.endswith("\n")
-        self.full_text.setPlainText("\n".join(lines))
-        self.recent_text.setPlainText("\n".join(lines[-self.recent_lines :]))
+        self._has_lines = bool(text)
+        self._needs_separator = bool(text) and not text.endswith(("\n", "\r"))
+        self.full_text.setPlainText(_without_terminator(text))
+        self.recent_text.setPlainText(_without_terminator(text))
 
     def _toggle_full(self, expanded: bool) -> None:
         self.full_text.setVisible(expanded)
         self.expand_button.setText("收起完整日志" if expanded else "展开完整日志")
 
     def append(self, message: str) -> None:
+        record = message if message.endswith(("\n", "\r")) else message + "\n"
         try:
-            with self.log_path.open("a", encoding="utf-8") as stream:
+            with self.log_path.open("a", encoding="utf-8", newline="") as stream:
                 separator = "\n" if self._needs_separator else ""
-                stream.write(separator + message + "\n")
+                stream.write(separator + record)
         except (OSError, UnicodeError) as error:
             self.error_occurred.emit(f"日志 {self.log_path}：{error}")
             raise
 
-        text = ("\n" if self._has_lines else "") + "\n".join((message + "\n").splitlines())
+        text = ("\n" if self._has_lines else "") + _without_terminator(record)
         for widget in (self.full_text, self.recent_text):
             widget.moveCursor(QTextCursor.MoveOperation.End)
             widget.insertPlainText(text)

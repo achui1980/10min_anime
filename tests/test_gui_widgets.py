@@ -120,6 +120,22 @@ def test_log_preserves_existing_unterminated_line(tmp_path, qtbot):
     assert log.read_text(encoding="utf-8").splitlines() == ["old", "开始阶段：ingest"]
 
 
+def test_log_preserves_message_newlines_and_terminates_only_when_needed(tmp_path, qtbot):
+    log = tmp_path / "gui.log"
+    panel = LogPanel(log, recent_lines=3)
+    qtbot.addWidget(panel)
+    panel.append("第一行\r\n\r\n第三行\r\n")
+    panel.append("第四行\n")
+    panel.append("第五行")
+    assert log.read_bytes() == "第一行\r\n\r\n第三行\r\n第四行\n第五行\n".encode()
+    assert panel.full_text.toPlainText() == "第一行\n\n第三行\n第四行\n第五行"
+    assert panel.recent_text.toPlainText() == "第三行\n第四行\n第五行"
+    reloaded = LogPanel(log, recent_lines=3)
+    qtbot.addWidget(reloaded)
+    assert reloaded.full_text.toPlainText() == panel.full_text.toPlainText()
+    assert reloaded.recent_text.toPlainText() == panel.recent_text.toPlainText()
+
+
 def test_log_appends_incrementally_without_reading_file(tmp_path, qtbot, monkeypatch):
     log = tmp_path / "gui.log"
     log.write_text("first\nunfinished", encoding="utf-8")
