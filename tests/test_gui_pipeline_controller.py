@@ -1,7 +1,9 @@
+import asyncio
 import threading
 
 import pytest
 from PySide6.QtCore import QUrl
+from PySide6.QtWidgets import QMessageBox
 
 from tenmin.gui.artifacts import find_artifacts
 from tenmin.gui.main_window import MainWindow
@@ -288,6 +290,155 @@ def test_rejected_second_start_does_not_mark_active_run_failed(project, monkeypa
     assert "运行中" in window.episode_cards[0].state_label.text()
     window.controller.stop()
     queue.run()
+
+
+def test_close_declined_keeps_pipeline_running(project, monkeypatch, qtbot):
+    import tenmin.gui.pipeline_controller as module
+
+    queue = Queue()
+    monkeypatch.setattr(module, "default_pool", lambda: queue)
+    prompts = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args: (prompts.append(args), QMessageBox.StandardButton.No)[1],
+    )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    assert window.controller.start_project_run(project.project_file, 2, ["render"], False)
+    worker = queue.workers[0]
+    try:
+        window.close()
+        assert window.isVisible()
+        assert window.controller.running
+        assert not worker._stop_requested
+        assert len(prompts) == 1
+        assert prompts[0][-1] == QMessageBox.StandardButton.No
+    finally:
+        window.controller.stop()
+        queue.run()
+
+
+def test_close_cancels_then_waits_for_worker_finished(project, monkeypatch, qtbot):
+    import tenmin.gui.pipeline_controller as module
+
+    queue = Queue()
+    monkeypatch.setattr(module, "default_pool", lambda: queue)
+    prompts = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args: (prompts.append(args), QMessageBox.StandardButton.Yes)[1],
+    )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    assert window.controller.start_project_run(project.project_file, 2, ["render"], False)
+    worker = queue.workers[0]
+    try:
+        window.close()
+        assert window.isVisible()
+        assert worker._stop_requested
+        window.close()
+        assert window.isVisible()
+        assert len(prompts) == 1
+        worker.signals.stopped.emit()
+        assert not window.controller.running
+        assert window.isVisible()
+        window.close()
+        assert window.isVisible()
+        worker.signals.finished.emit()
+        assert not window.isVisible()
+        assert len(prompts) == 1
+    finally:
+        if window.controller.running:
+            window.controller.stop()
+            queue.run()
+
+
+def test_close_waits_if_terminal_signal_precedes_worker_finished(project, monkeypatch, qtbot):
+    import tenmin.gui.pipeline_controller as module
+
+    queue = Queue()
+    monkeypatch.setattr(module, "default_pool", lambda: queue)
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    assert window.controller.start_project_run(project.project_file, 2, ["render"], False)
+    worker = queue.workers[0]
+    worker.signals.stopped.emit()
+    assert not window.controller.running
+    window.close()
+    assert window.isVisible()
+    worker.signals.finished.emit()
+    assert not window.isVisible()
+
+
+def test_worker_finishes_while_close_confirmation_is_open(project, monkeypatch, qtbot):
+    import tenmin.gui.pipeline_controller as module
+
+    queue = Queue()
+    monkeypatch.setattr(module, "default_pool", lambda: queue)
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    assert window.controller.start_project_run(project.project_file, 2, ["render"], False)
+    worker = queue.workers[0]
+
+    def confirm(*_args):
+        worker.signals.stopped.emit()
+        worker.signals.finished.emit()
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    window.close()
+    assert not window.isVisible()
+
+
+def test_close_waits_for_real_async_worker_cleanup(project, monkeypatch, qtbot):
+    import tenmin.gui.pipeline_controller as module
+
+    entered, cleaning, release = threading.Event(), threading.Event(), threading.Event()
+
+    async def run(*_args, **_kwargs):
+        entered.set()
+        try:
+            while True:
+                await asyncio.sleep(0.01)
+        finally:
+            cleaning.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(module, "run_pipeline", run)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    assert window.controller.start_project_run(project.project_file, 2, ["render"], False)
+    try:
+        qtbot.waitUntil(entered.is_set)
+        window.close()
+        qtbot.waitUntil(cleaning.is_set)
+        assert window.isVisible()
+        release.set()
+        qtbot.waitUntil(lambda: not window.isVisible())
+        assert not window.controller.workers_pending
+    finally:
+        release.set()
+        qtbot.waitUntil(lambda: not window.controller.workers_pending)
+
+
+def test_close_still_waits_for_import_preview(qtbot):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    window.import_thread = object()
+    try:
+        window.close()
+        assert window.isVisible()
+        assert "导入预览" in window.detail_error.text()
+    finally:
+        window.import_thread = None
 
 
 def test_real_worker_runs_off_ui_thread_and_closes_provider(project, monkeypatch, qtbot):

@@ -45,6 +45,7 @@ class PipelineController(QObject):
     failed = Signal(object)
     rejected = Signal(str)
     stopped = Signal()
+    worker_finished = Signal()
 
     def __init__(self, parent=None, *, pool=None):
         super().__init__(parent)
@@ -59,6 +60,10 @@ class PipelineController(QObject):
     @property
     def running(self) -> bool:
         return self._owner is not None
+
+    @property
+    def workers_pending(self) -> bool:
+        return bool(self._workers)
 
     def start_project_run(self, project_file, episode, stages, force) -> bool:
         owner = uuid4().hex
@@ -111,7 +116,7 @@ class PipelineController(QObject):
             worker.signals.succeeded.connect(self._success)
             worker.signals.failed.connect(self._failure)
             worker.signals.stopped.connect(self._stopped)
-            worker.signals.finished.connect(lambda: self._workers.discard(worker))
+            worker.signals.finished.connect(lambda: self._worker_finished(worker))
             self.running_changed.emit(True)
             self._pool.start(worker)
             return True
@@ -123,6 +128,10 @@ class PipelineController(QObject):
     def stop(self):
         if self._worker is not None:
             self._worker.request_stop()
+
+    def _worker_finished(self, worker):
+        self._workers.discard(worker)
+        self.worker_finished.emit()
 
     def _release(self):
         if self._owner is not None:

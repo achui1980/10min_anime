@@ -49,6 +49,7 @@ class MainWindow(QMainWindow):
         self.work_dir = Path(work_dir)
         self.import_thread: ImportPreviewWorker | None = None
         self._import_service: EpisodeService | None = None
+        self._close_after_worker_finished = False
         self._selection_generation = 0
         self._import_generation = 0
         self.project_list = ProjectList(ProjectStore(self.work_dir), self)
@@ -106,6 +107,7 @@ class MainWindow(QMainWindow):
         self.project_list.list_widget.currentItemChanged.connect(self._project_selection_changed)
         self.artifact_open_requested.connect(self._open_artifact)
         self.controller.running_changed.connect(self._running_changed)
+        self.controller.worker_finished.connect(self._worker_finished)
         self.controller.stage_started.connect(self._stage_started)
         self.controller.stage_skipped.connect(lambda stage: self._log(f"跳过阶段：{stage}"))
         self.controller.stage_done.connect(lambda stage: self._log(f"完成阶段：{stage}"))
@@ -241,7 +243,31 @@ class MainWindow(QMainWindow):
             self.detail_error.setText("导入预览仍在运行，请等待完成后关闭。")
             event.ignore()
             return
+        if self._close_after_worker_finished:
+            event.ignore()
+            return
+        if self.controller.running:
+            answer = QMessageBox.question(
+                self, "停止流水线",
+                "流水线仍在运行。关闭将请求取消并等待清理完成，是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self.controller.stop()
+        if self.controller.workers_pending:
+            self._close_after_worker_finished = True
+            self._running_changed(self.controller.running)
+            event.ignore()
+            return
         super().closeEvent(event)
+
+    def _worker_finished(self) -> None:
+        if self._close_after_worker_finished and not self.controller.workers_pending:
+            self._close_after_worker_finished = False
+            self.close()
 
     def _trash_project(self, record: ProjectRecord) -> None:
         answer = QMessageBox.question(
@@ -350,7 +376,7 @@ class MainWindow(QMainWindow):
             self.detail_error.setText(f"无法重新加载项目：{error}")
 
     def _running_changed(self, running: bool) -> None:
-        busy = running or self.import_thread is not None
+        busy = running or self.import_thread is not None or self._close_after_worker_finished
         self.run_panel.set_running(running)
         if busy and not running:
             self.run_panel.start_button.setEnabled(False)
@@ -370,7 +396,10 @@ class MainWindow(QMainWindow):
             self.config_form.setEnabled(not busy)
 
     def _start_run(self, episode, stages, force) -> None:
-        if self._record is None or self.import_thread is not None:
+        if (
+            self._record is None or self.import_thread is not None
+            or self._close_after_worker_finished
+        ):
             return
         if self.controller.start_project_run(self._record.project_file, episode, stages, force):
             self._set_state("运行中")
