@@ -7,6 +7,7 @@ from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any
 
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -78,6 +79,8 @@ def apply_common_config(
 class CommonConfigForm(QWidget):
     """Editable form for the small set of project-wide GUI settings."""
 
+    saved = Signal()
+
     def __init__(self, project_file: Path, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.project_file = Path(project_file)
@@ -142,3 +145,4 @@ class CommonConfigForm(QWidget):
             self.status_label.setText(f"无法保存：{error}")
             return
         self.status_label.setText("设置已保存")
+        self.saved.emit()
