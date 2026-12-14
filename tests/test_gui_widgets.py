@@ -1,0 +1,154 @@
+import pytest
+from PySide6.QtCore import Qt
+
+from tenmin.gui.main_window import MainWindow
+from tenmin.gui.project_store import ProjectStore
+from tenmin.gui.widgets.episode_list import EpisodeCard
+from tenmin.gui.widgets.log_panel import LogPanel
+from tenmin.gui.widgets.project_list import ProjectList
+from tenmin.gui.widgets.run_panel import RunPanel
+from tenmin.pipeline import STAGES
+
+
+def test_project_selection_refresh_and_actions(tmp_path, qtbot):
+    store = ProjectStore(tmp_path)
+    record = store.create(slug="show", show="Show")
+    panel = ProjectList(store)
+    qtbot.addWidget(panel)
+    panel.refresh()
+    with qtbot.waitSignal(panel.project_selected) as selected:
+        panel.list_widget.setCurrentRow(0)
+    assert selected.args == [record]
+    with qtbot.waitSignal(panel.create_requested):
+        qtbot.mouseClick(panel.create_button, Qt.MouseButton.LeftButton)
+    with qtbot.waitSignal(panel.trash_requested) as trash:
+        qtbot.mouseClick(panel.trash_button, Qt.MouseButton.LeftButton)
+    assert trash.args == [record]
+    panel.refresh()
+    assert panel.list_widget.currentItem() is not None
+
+
+def test_episode_card_artifacts_and_status(tmp_path, qtbot):
+    mp4 = tmp_path / "E02.mp4"
+    mp4.touch()
+    card = EpisodeCard(
+        episode=2,
+        source_status="已登记",
+        run_state="失败",
+        error_summary="错误",
+        mp4=mp4,
+        subtitle=tmp_path / "missing.srt",
+    )
+    qtbot.addWidget(card)
+    assert "02" in card.title_label.text()
+    assert "已登记" in card.source_label.text()
+    assert "失败" in card.state_label.text()
+    assert "错误" in card.error_label.text()
+    assert card.mp4_button.isEnabled()
+    for button in (
+        card.subtitle_button,
+        card.narration_button,
+        card.script_button,
+        card.report_button,
+    ):
+        assert not button.isEnabled()
+    with qtbot.waitSignal(card.artifact_open_requested) as opened:
+        qtbot.mouseClick(card.mp4_button, Qt.MouseButton.LeftButton)
+    assert opened.args == [mp4]
+
+
+def test_run_panel_emits_selection_and_disables_active_controls(qtbot):
+    panel = RunPanel()
+    qtbot.addWidget(panel)
+    panel.set_episodes([2, 4])
+    assert list(panel.stage_checkboxes) == list(STAGES)
+    panel.episode_combo.setCurrentIndex(1)
+    panel.stage_checkboxes[STAGES[0]].setChecked(False)
+    panel.force_checkbox.setChecked(True)
+    with qtbot.waitSignal(panel.start_requested) as start:
+        qtbot.mouseClick(panel.start_button, Qt.MouseButton.LeftButton)
+    assert start.args == [4, list(STAGES[1:]), True]
+    panel.set_running(True)
+    assert not panel.start_button.isEnabled()
+    assert panel.stop_button.isEnabled()
+    with qtbot.waitSignal(panel.stop_requested):
+        qtbot.mouseClick(panel.stop_button, Qt.MouseButton.LeftButton)
+    panel.set_running(False)
+    assert panel.start_button.isEnabled()
+    assert not panel.stop_button.isEnabled()
+
+
+def test_logs_persist_append_only_and_show_recent_and_full(tmp_path, qtbot):
+    log = tmp_path / "gui.log"
+    log.write_text("old\n", encoding="utf-8")
+    panel = LogPanel(log, recent_lines=2)
+    qtbot.addWidget(panel)
+    panel.append_stage_started("ingest")
+    panel.append_substep("ingest", 1, 2, "读取")
+    panel.append_stage_done("ingest")
+    assert "old" not in panel.recent_text.toPlainText()
+    assert "读取" in panel.recent_text.toPlainText()
+    assert "old" in panel.full_text.toPlainText()
+    assert log.read_text(encoding="utf-8") == panel.full_text.toPlainText() + "\n"
+    assert panel.full_text.isHidden()
+    panel.expand_button.click()
+    assert not panel.full_text.isHidden()
+    reloaded = LogPanel(log, recent_lines=2)
+    qtbot.addWidget(reloaded)
+    assert reloaded.full_text.toPlainText() == panel.full_text.toPlainText()
+
+
+def test_log_write_errors_propagate(tmp_path, qtbot):
+    panel = LogPanel(tmp_path / "absent" / "gui.log")
+    qtbot.addWidget(panel)
+    with qtbot.waitSignal(panel.error_occurred) as error:
+        with pytest.raises(OSError):
+            panel.append_stage_started("ingest")
+    assert "gui.log" in error.args[0]
+    assert "ingest" not in panel.full_text.toPlainText()
+
+
+def test_log_preserves_existing_unterminated_line(tmp_path, qtbot):
+    log = tmp_path / "gui.log"
+    log.write_text("old", encoding="utf-8")
+    panel = LogPanel(log)
+    qtbot.addWidget(panel)
+    panel.append_stage_started("ingest")
+    assert log.read_text(encoding="utf-8").splitlines() == ["old", "开始阶段：ingest"]
+
+
+def test_main_window_selection_and_discovery_errors(tmp_path, qtbot):
+    store = ProjectStore(tmp_path)
+    record = store.create(slug="show", show="Show")
+    record.project_file.write_text(
+        "slug: show\nshow: Show\nepisodes:\n  - number: 2\n    video: source.mp4\n  - number: 3\n",
+        encoding="utf-8",
+    )
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "project.yaml").write_text("bad: value\n", encoding="utf-8")
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.refresh_projects(tmp_path)
+    assert "project.yaml" in window.discovery_errors.text()
+    window.project_list.list_widget.setCurrentRow(0)
+    assert len(window.episode_cards) == 2
+    assert "已登记" in window.episode_cards[0].source_label.text()
+    assert "未登记" in window.episode_cards[1].source_label.text()
+    assert window.detail_tabs.currentWidget() is window.episodes_page
+    assert window.log_panel.log_path == record.project_file.parent / "gui.log"
+    assert window.run_panel.episode_combo.count() == 2
+    window.log_panel.log_path = tmp_path / "absent" / "gui.log"
+    with pytest.raises(OSError):
+        window.log_panel.append_stage_started("ingest")
+    assert "gui.log" in window.detail_error.text()
+
+
+def test_main_window_shows_log_read_errors_without_opening_log_tab(tmp_path, qtbot):
+    record = ProjectStore(tmp_path).create(slug="show", show="Show")
+    (record.project_file.parent / "gui.log").write_bytes(b"\xff")
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.refresh_projects(tmp_path)
+    window.project_list.list_widget.setCurrentRow(0)
+    assert "日志" in window.detail_error.text()
