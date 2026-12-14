@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QScrollArea,
     QSplitter,
     QTabWidget,
@@ -39,6 +40,7 @@ class MainWindow(QMainWindow):
         self.project_list = ProjectList(ProjectStore(Path("work")), self)
         self.discovery_errors = self.project_list.discovery_errors
         self.project_list.project_selected.connect(self._select_project)
+        self.project_list.trash_requested.connect(self._trash_project)
         self.detail_tabs = QTabWidget(self)
         self.episodes_page = QWidget(self)
         episodes_layout = QHBoxLayout(self.episodes_page)
@@ -100,6 +102,23 @@ class MainWindow(QMainWindow):
     def refresh_projects(self, work_dir: Path) -> None:
         """Refresh the project list and display invalid project configuration errors."""
         self.project_list.store = ProjectStore(work_dir)
+        self.project_list.refresh()
+
+    def _trash_project(self, record: ProjectRecord) -> None:
+        answer = QMessageBox.question(
+            self,
+            "移至废纸篓",
+            f"确定将项目 {record.slug} 移至废纸篓吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.project_list.store.move_to_trash(record.project_file.parent, confirmed=True)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.detail_error.setText(f"无法移动项目到废纸篓：{error}。请检查权限后重试。")
+            return
         self.project_list.refresh()
 
     def _project_selection_changed(

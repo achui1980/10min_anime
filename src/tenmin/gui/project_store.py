@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +16,26 @@ from tenmin.cli import build_project_template
 from tenmin.config import ProjectConfig, load_project
 
 _SAFE_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
+
+
+def _move_to_trash(project_dir: Path) -> None:
+    if sys.platform != "darwin":
+        raise RuntimeError("移至废纸篓仅支持 macOS，请在 macOS 上操作或手动移动项目目录")
+    script = (
+        "on run argv\n"
+        "set target to POSIX file (item 1 of argv) as alias\n"
+        'tell application "Finder" to delete target\n'
+        "end run"
+    )
+    try:
+        subprocess.run(
+            ["osascript", "-e", script, str(project_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"Finder 无法移动项目：{error.stderr or error}") from error
 
 
 @dataclass(frozen=True)
@@ -120,3 +142,18 @@ class ProjectStore:
     def load(self, record: ProjectRecord) -> ProjectConfig:
         """Load a project's validated config, bound to its project directory."""
         return load_project(record.project_file)
+
+    def move_to_trash(self, project_dir: Path, confirmed: bool = False) -> None:
+        """Move a confirmed project inside the work directory to macOS Trash."""
+        if confirmed is not True:
+            raise PermissionError("移动项目到废纸篓前必须确认")
+        root = self.work_dir.resolve()
+        directory = Path(project_dir).resolve()
+        if (
+            directory == root
+            or not directory.is_relative_to(root)
+            or not directory.is_dir()
+            or not (directory / "project.yaml").is_file()
+        ):
+            raise ValueError(f"不是工作目录内的有效项目目录：{project_dir}")
+        _move_to_trash(directory)
