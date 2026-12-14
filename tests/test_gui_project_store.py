@@ -22,6 +22,14 @@ def test_discovery_finds_only_valid_project_dirs_in_sorted_order(tmp_path: Path)
     assert [record.slug for record in records] == ["alpha", "zeta"]
 
 
+def test_discovery_ignores_symlink_to_project_in_workdir(tmp_path: Path):
+    store = ProjectStore(tmp_path)
+    record = store.create(slug="saijo", show="Saijo")
+    (tmp_path / "alias").symlink_to(tmp_path / "saijo", target_is_directory=True)
+
+    assert store.discover() == [record]
+
+
 def test_discovery_surfaces_invalid_project_config(tmp_path: Path):
     project_dir = tmp_path / "broken"
     project_dir.mkdir()

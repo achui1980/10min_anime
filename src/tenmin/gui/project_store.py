@@ -66,7 +66,7 @@ class ProjectStore:
             return records
 
         for project_dir in project_dirs:
-            if not project_dir.is_dir():
+            if project_dir.is_symlink() or not project_dir.is_dir():
                 continue
             project_file = project_dir / "project.yaml"
             if not project_file.exists() and not project_file.is_symlink():
