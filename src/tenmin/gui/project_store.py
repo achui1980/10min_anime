@@ -107,7 +107,7 @@ class ProjectStore:
         project_dir.mkdir(exist_ok=False)
         try:
             (project_dir / "srt").mkdir()
-            write_text(project_file, serialized)
+            write_text(project_file, serialized, encoding="utf-8")
         except BaseException:
             with suppress(OSError):
                 (project_dir / "srt").rmdir()
