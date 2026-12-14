@@ -1091,6 +1091,7 @@ Test:
 - emit stage/substep/success signals;
 - enable artifact open button;
 - emit stop/failure and show recoverable state.
+- verify closing during a run asks first, requests cooperative stop only after Yes, and waits for worker completion before exiting.
 
 Do not test provider/network calls in this smoke test.
 
