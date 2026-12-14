@@ -157,3 +157,33 @@ async def test_import_directory_preflights_all_sources_before_writing(
     assert project_file.read_text(encoding="utf-8") == initial_yaml
     assert not (tmp_path / "srt/E01.srt").exists()
     assert not (tmp_path / "srt/E02.srt").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_suffix", ["mkv", "srt"])
+async def test_apply_import_plan_preflights_all_sources_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_suffix: str
+):
+    project_file = _project_file(tmp_path)
+    directory = tmp_path / "season"
+    directory.mkdir()
+    service = EpisodeService(project_file)
+    for number in (1, 2):
+        (directory / f"Example E{number:02d}.mkv").write_bytes(b"video")
+        (directory / f"Example E{number:02d}.srt").write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n", encoding="utf-8"
+        )
+    monkeypatch.setattr(importer, "_source_duration", lambda *_args: None)
+    preview = await service.preview_import_directory(directory)
+    assert len(preview.items) == 2
+    initial_yaml = project_file.read_text(encoding="utf-8")
+    missing = directory / f"Example E02.{missing_suffix}"
+    missing.unlink()
+
+    with pytest.raises(FileNotFoundError) as error:
+        service.apply_import_plan(preview)
+
+    assert str(missing) in str(error.value)
+    assert project_file.read_text(encoding="utf-8") == initial_yaml
+    assert not (tmp_path / "srt/E01.srt").exists()
+    assert not (tmp_path / "srt/E02.srt").exists()
