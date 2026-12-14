@@ -56,10 +56,40 @@ def test_trash_rejects_outside_and_escaping_symlink(project, tmp_path, monkeypat
     assert calls == []
 
 
+def test_trash_rejects_symlink_to_another_project(project, monkeypatch):
+    store, _ = project
+    target_record = store.create(slug="target", show="Target")
+    target = target_record.project_file.parent
+    link = store.work_dir / "alias"
+    link.symlink_to(target, target_is_directory=True)
+    calls = []
+    monkeypatch.setattr(project_store, "_move_to_trash", calls.append, raising=False)
+
+    with pytest.raises(ValueError):
+        store.move_to_trash(link, confirmed=True)
+
+    assert target.is_dir()
+    assert target_record.project_file.is_file()
+    assert calls == []
+
+
 def test_trash_rejects_directory_without_project_yaml(project, monkeypatch):
     store, _ = project
     directory = store.work_dir / "not-a-project"
     directory.mkdir()
+    calls = []
+    monkeypatch.setattr(project_store, "_move_to_trash", calls.append, raising=False)
+
+    with pytest.raises(ValueError):
+        store.move_to_trash(directory, confirmed=True)
+    assert calls == []
+
+
+def test_trash_rejects_nested_project_directory(project, monkeypatch):
+    store, _ = project
+    directory = store.work_dir / "nested" / "project"
+    directory.mkdir(parents=True)
+    (directory / "project.yaml").write_text("show: Nested\nslug: nested\n")
     calls = []
     monkeypatch.setattr(project_store, "_move_to_trash", calls.append, raising=False)
 

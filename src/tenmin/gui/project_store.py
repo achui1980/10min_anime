@@ -147,11 +147,13 @@ class ProjectStore:
         """Move a confirmed project inside the work directory to macOS Trash."""
         if confirmed is not True:
             raise PermissionError("移动项目到废纸篓前必须确认")
+        requested = Path(project_dir)
+        if requested.is_symlink():
+            raise ValueError(f"不是工作目录内的有效项目目录：{project_dir}")
         root = self.work_dir.resolve()
-        directory = Path(project_dir).resolve()
+        directory = requested.resolve()
         if (
-            directory == root
-            or not directory.is_relative_to(root)
+            directory.parent != root
             or not directory.is_dir()
             or not (directory / "project.yaml").is_file()
         ):
