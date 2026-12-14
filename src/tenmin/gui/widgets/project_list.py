@@ -16,7 +16,6 @@ from tenmin.gui.project_store import ProjectRecord, ProjectStore
 
 class ProjectList(QWidget):
     project_selected = Signal(object)
-    selection_cleared = Signal()
     create_requested = Signal()
     trash_requested = Signal(object)
 
@@ -63,8 +62,6 @@ class ProjectList(QWidget):
         self.trash_button.setEnabled(current is not None)
         if current is not None:
             self.project_selected.emit(current.data(Qt.ItemDataRole.UserRole))
-        else:
-            self.selection_cleared.emit()
 
     def _request_trash(self) -> None:
         item = self.list_widget.currentItem()

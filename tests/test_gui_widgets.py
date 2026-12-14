@@ -15,6 +15,7 @@ def test_project_selection_refresh_and_actions(tmp_path, qtbot):
     record = store.create(slug="show", show="Show")
     panel = ProjectList(store)
     qtbot.addWidget(panel)
+    assert not hasattr(panel, "selection_cleared")
     panel.refresh()
     with qtbot.waitSignal(panel.project_selected) as selected:
         panel.list_widget.setCurrentRow(0)

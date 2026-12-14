@@ -32,7 +32,6 @@ class MainWindow(QMainWindow):
         self.project_list = ProjectList(ProjectStore(Path("work")), self)
         self.discovery_errors = self.project_list.discovery_errors
         self.project_list.project_selected.connect(self._select_project)
-        self.project_list.selection_cleared.connect(self._clear_project)
         self.detail_tabs = QTabWidget(self)
         self.episodes_page = QWidget(self)
         episodes_layout = QHBoxLayout(self.episodes_page)
