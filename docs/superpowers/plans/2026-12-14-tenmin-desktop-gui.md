@@ -834,6 +834,10 @@ def find_artifacts(cfg: ProjectConfig, episode: int) -> EpisodeArtifacts:
 
 Verify exact `Paths` method names before coding: inspect `pipeline.Paths` rather than assuming names such as `rendered_video`, `zh_srt`, or `narration`.
 
+Task 7 integration must populate and refresh each episode card's MP4, subtitle,
+narration, script, and report paths, and connect its artifact-open requests to an
+OS open adapter. Task 5 deliberately leaves discovery and opening unwired.
+
 - [ ] **Step 4: Implement controller seams**
 
 `PipelineController.start_project_run(...)`:

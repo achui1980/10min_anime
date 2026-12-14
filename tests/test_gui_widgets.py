@@ -153,3 +153,30 @@ def test_main_window_shows_log_read_errors_without_opening_log_tab(tmp_path, qtb
     window.refresh_projects(tmp_path)
     window.project_list.list_widget.setCurrentRow(0)
     assert "日志" in window.detail_error.text()
+
+
+def test_refresh_clears_detail_when_selected_project_disappears(tmp_path, qtbot):
+    record = ProjectStore(tmp_path).create(slug="show", show="Show")
+    record.project_file.write_text(
+        "slug: show\nshow: Show\nepisodes:\n  - number: 2\n    video: source.mp4\n",
+        encoding="utf-8",
+    )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.refresh_projects(tmp_path)
+    window.project_list.list_widget.setCurrentRow(0)
+    assert len(window.episode_cards) == 1
+    assert window.log_panel is not None
+    window.refresh_projects(tmp_path)
+    assert len(window.episode_cards) == 1
+    assert window.log_panel is not None
+
+    record.project_file.unlink()
+    window.project_list.refresh()
+
+    assert window.project_list.list_widget.currentItem() is None
+    assert not window.episode_cards
+    assert window.run_panel.episode_combo.count() == 0
+    assert not window.run_panel.start_button.isEnabled()
+    assert window.log_panel is None
+    assert window.settings_label.text() == "请选择项目"

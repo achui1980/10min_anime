@@ -6,6 +6,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
+    QListWidgetItem,
     QMainWindow,
     QScrollArea,
     QSplitter,
@@ -67,12 +68,19 @@ class MainWindow(QMainWindow):
         splitter.addWidget(detail)
         splitter.setStretchFactor(1, 1)
         self.setCentralWidget(splitter)
+        self.project_list.list_widget.currentItemChanged.connect(self._project_selection_changed)
         self.project_list.refresh()
 
     def refresh_projects(self, work_dir: Path) -> None:
         """Refresh the project list and display invalid project configuration errors."""
         self.project_list.store = ProjectStore(work_dir)
         self.project_list.refresh()
+
+    def _project_selection_changed(
+        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
+    ) -> None:
+        if current is None:
+            self._clear_project()
 
     def _clear_project(self) -> None:
         for card in self.episode_cards:
