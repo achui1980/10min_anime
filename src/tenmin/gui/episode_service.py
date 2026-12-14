@@ -55,10 +55,6 @@ class EpisodeService:
 
     def apply_import_plan(self, plan: ImportPlan) -> ProjectConfig:
         """Apply a previously previewed plan through the importer's shared write path."""
-        for item in plan.items:
-            for source in (item.pair.video, item.pair.srt):
-                if source is not None and not source.is_file():
-                    raise FileNotFoundError(f"找不到要导入的来源文件：{source}")
         return importer.apply_import_plan(self.load(), plan)
 
     async def import_directory(
