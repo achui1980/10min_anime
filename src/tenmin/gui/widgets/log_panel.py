@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import Signal
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 
@@ -20,6 +21,7 @@ class LogPanel(QWidget):
         layout = QVBoxLayout(self)
         self.recent_text = QPlainTextEdit(self)
         self.recent_text.setReadOnly(True)
+        self.recent_text.document().setMaximumBlockCount(recent_lines)
         self.full_text = QPlainTextEdit(self)
         self.full_text.setReadOnly(True)
         self.full_text.hide()
@@ -29,11 +31,13 @@ class LogPanel(QWidget):
         layout.addWidget(self.recent_text)
         layout.addWidget(self.expand_button)
         layout.addWidget(self.full_text)
-        if self.log_path.exists():
-            self._display(self.log_path.read_text(encoding="utf-8"))
-
-    def _display(self, text: str) -> None:
+        try:
+            text = self.log_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = ""
         lines = text.splitlines()
+        self._has_lines = bool(lines)
+        self._needs_separator = bool(text) and not text.endswith("\n")
         self.full_text.setPlainText("\n".join(lines))
         self.recent_text.setPlainText("\n".join(lines[-self.recent_lines :]))
 
@@ -43,15 +47,19 @@ class LogPanel(QWidget):
 
     def append(self, message: str) -> None:
         try:
-            with self.log_path.open("a+", encoding="utf-8") as stream:
-                stream.seek(0)
-                existing = stream.read()
-                separator = "\n" if existing and not existing.endswith("\n") else ""
+            with self.log_path.open("a", encoding="utf-8") as stream:
+                separator = "\n" if self._needs_separator else ""
                 stream.write(separator + message + "\n")
-            self._display(self.log_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError) as error:
             self.error_occurred.emit(f"日志 {self.log_path}：{error}")
             raise
+
+        text = ("\n" if self._has_lines else "") + "\n".join((message + "\n").splitlines())
+        for widget in (self.full_text, self.recent_text):
+            widget.moveCursor(QTextCursor.MoveOperation.End)
+            widget.insertPlainText(text)
+        self._has_lines = True
+        self._needs_separator = False
 
     def append_stage_started(self, stage: str) -> None:
         self.append(f"开始阶段：{stage}")

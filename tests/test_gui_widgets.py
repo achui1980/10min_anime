@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from PySide6.QtCore import Qt
 
@@ -116,6 +118,47 @@ def test_log_preserves_existing_unterminated_line(tmp_path, qtbot):
     qtbot.addWidget(panel)
     panel.append_stage_started("ingest")
     assert log.read_text(encoding="utf-8").splitlines() == ["old", "开始阶段：ingest"]
+
+
+def test_log_appends_incrementally_without_reading_file(tmp_path, qtbot, monkeypatch):
+    log = tmp_path / "gui.log"
+    log.write_text("first\nunfinished", encoding="utf-8")
+    panel = LogPanel(log, recent_lines=3)
+    qtbot.addWidget(panel)
+    original_open = Path.open
+
+    def append_only(path, mode="r", *args, **kwargs):
+        if path == log:
+            assert mode == "a"
+        return original_open(path, mode, *args, **kwargs)
+
+    def no_full_reset(_text):
+        pytest.fail("append rebuilt the full log widget")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", append_only)
+        patch.setattr(panel.full_text, "setPlainText", no_full_reset)
+        for message in ("one", "two\nthree", "four", "five"):
+            panel.append(message)
+
+    assert panel.recent_text.toPlainText().splitlines() == ["three", "four", "five"]
+    assert panel.recent_text.document().blockCount() <= 3
+    expected = ["first", "unfinished", "one", "two", "three", "four", "five"]
+    assert panel.full_text.toPlainText().splitlines() == expected
+    assert log.read_text(encoding="utf-8").splitlines() == expected
+
+
+@pytest.mark.parametrize("initial", ["", "old\n\n", "old"])
+def test_log_incremental_views_preserve_blank_and_multiline_events(initial, tmp_path, qtbot):
+    log = tmp_path / "gui.log"
+    log.write_text(initial, encoding="utf-8")
+    panel = LogPanel(log, recent_lines=3)
+    qtbot.addWidget(panel)
+    for message in ("", "first\n", "second\r\nthird", ""):
+        panel.append(message)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert panel.full_text.toPlainText() == "\n".join(lines)
+        assert panel.recent_text.toPlainText() == "\n".join(lines[-3:])
 
 
 def test_main_window_selection_and_discovery_errors(tmp_path, qtbot):
