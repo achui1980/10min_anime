@@ -24,7 +24,7 @@ class EpisodeService:
         self,
         *,
         episode: int,
-        video: Path | None,
+        video: Path | None = None,
         srt: Path | None = None,
     ) -> ProjectConfig:
         if video is None:
@@ -57,13 +57,19 @@ class EpisodeService:
         """Apply a previously previewed plan through the importer's shared write path."""
         return importer.apply_import_plan(self.load(), plan)
 
-    async def import_directory(self, directory: Path, *, yes: bool = True) -> ImportPlan:
-        """Preview an import and apply it only when the caller confirms with ``yes``.
-
-        A GUI can first call this with ``yes=False`` to present the exact plan returned,
-        then ask for confirmation and pass that plan to :meth:`apply_import_plan`.
-        """
-        plan = await self.preview_import_directory(directory)
-        if yes and plan.items:
+    async def import_directory(
+        self,
+        directory: Path,
+        *,
+        confirmed: bool = False,
+        plan: ImportPlan | None = None,
+    ) -> ImportPlan:
+        """Preview by default; apply only the exact plan supplied after confirmation."""
+        if confirmed:
+            if plan is None:
+                raise ValueError("确认导入时必须提供此前预览的导入计划")
             self.apply_import_plan(plan)
-        return plan
+            return plan
+        if plan is not None:
+            return plan
+        return await self.preview_import_directory(directory)
