@@ -1000,6 +1000,7 @@ git commit -m "feat(gui): add tenmin-gui launcher"
 - Create: `src/tenmin/gui/episode_dialog.py`
 - Create: `src/tenmin/gui/import_preview_worker.py`
 - Modify: `src/tenmin/gui/main_window.py`
+- Modify: `src/tenmin/gui/config_form.py`
 - Modify: `tests/test_gui_widgets.py`
 - Create: `tests/test_gui_workflow_integration.py`
 
