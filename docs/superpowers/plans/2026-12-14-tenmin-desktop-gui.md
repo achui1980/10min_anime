@@ -994,10 +994,84 @@ git add pyproject.toml README.md tests/test_gui_cli_entry.py
 git commit -m "feat(gui): add tenmin-gui launcher"
 ```
 
-## Task 10: End-to-end GUI smoke test and full verification
+## Task 10: Wire project creation, settings, and episode registration into the window
+
+**Files:**
+- Create: `src/tenmin/gui/episode_dialog.py`
+- Create: `src/tenmin/gui/import_preview_worker.py`
+- Modify: `src/tenmin/gui/main_window.py`
+- Modify: `tests/test_gui_widgets.py`
+- Create: `tests/test_gui_workflow_integration.py`
+
+- [ ] **Step 1: Add failing workflow integration tests**
+
+Use temporary projects and fake video/SRT files. `MainWindow` must accept `work_dir: Path = Path("work")` so tests can isolate project state. The concrete tests must be named:
+
+- `test_create_project_action_opens_wizard_and_selects_created_project`: replace the dialog with an accepted wizard whose `record` is created through `ProjectStore`; click the project list create button; assert the list contains and selects that record.
+- `test_single_episode_action_registers_video_and_optional_srt`: select a project, replace `EpisodeDialog.exec()` with an accepted dialog exposing `episode_number`, `video_path`, and `srt_path`; click Add Episode; reload `project.yaml` and assert both sources are registered.
+- `test_import_preview_cancel_never_applies_plan`: call the completed preview handler with a real `ImportPlan`, mock the confirmation response to No, assert `EpisodeService.apply_import_plan` was not called and project YAML bytes are unchanged.
+- `test_import_preview_confirm_applies_exact_plan`: mock confirmation to Yes, assert the identical plan object is passed to `EpisodeService.apply_import_plan`, then assert the project detail refreshes.
+- `test_project_settings_form_loads_and_saves`: select a project, assert `CommonConfigForm` is installed in the settings tab, edit the model, click Save, and verify only the common-config fields changed while a YAML comment and an unexposed field remain.
+- `test_import_preview_worker_runs_async_planning_off_ui_thread`: use a fake async `EpisodeService.preview_import_directory`; wait on the worker’s plan-ready signal and assert the plan reaches the window without blocking the Qt event loop.
+
+All tests use monkeypatches/fakes for provider factory, confirmation dialog, and async preview. Do not invoke real LLM, ffprobe, network, or Trash calls.
+
+- [ ] **Step 2: Run the tests and verify failure**
+
+Run: `uv run pytest tests/test_gui_workflow_integration.py tests/test_gui_widgets.py -q`
+
+Expected: FAIL because MainWindow has no connected create, episode, import, or settings actions.
+
+- [ ] **Step 3: Add the single-episode dialog**
+
+`EpisodeDialog` is a focused `QDialog` with:
+
+- positive integer episode number;
+- video chooser (required);
+- optional SRT chooser;
+- inline validation and accepted values.
+
+Expose accepted values as `episode_number: int`, `video_path: Path`, and `srt_path: Path | None`.
+The dialog must not copy media itself. On acceptance, MainWindow delegates to `EpisodeService.register(...)`.
+
+- [ ] **Step 4: Connect project creation**
+
+Connect `ProjectList.create_requested` to a handler that creates `ProjectWizard(ProjectStore(work_dir), parent=self)`, executes it, and on acceptance refreshes the project list and selects the created record. Cancellation performs no writes.
+
+- [ ] **Step 5: Connect project settings**
+
+Replace the static settings label with the existing common-config widget. Load it from the selected project’s current values. Save through the existing round-trip update helper, reload the project, and refresh episode state. Keep source/target language informational as designed; do not claim they affect pipeline output.
+
+- [ ] **Step 6: Connect single-episode registration**
+
+Show an “Add episode” action only when a project is selected. On dialog acceptance, delegate to `EpisodeService.register`, reload the project, and refresh the episode cards/run selector. Show `ValueError`, `FileNotFoundError`, and `ProjectConfigError` in the UI without swallowing unknown exceptions.
+
+- [ ] **Step 7: Connect batch directory import with preview and confirmation**
+
+Show an “Import directory” action only for a selected project. `ImportPreviewWorker` runs `asyncio.run(EpisodeService.preview_import_directory(directory))` in a `QThread` and emits `plan_ready(ImportPlan)` / `failed(Exception)` signals; AV matching or ambiguity resolution must not freeze Qt. Display `tenmin.importer.render_preview(plan, op_length=cfg.credits.op_length)` plus plan warnings. If there are no importable items, show the result and do not offer confirmation. Otherwise use a confirmation dialog defaulting to No. Only after Yes call `EpisodeService.apply_import_plan` with the exact returned plan. Cancellation must not write project YAML or copy SRTs. Surface planning/apply errors and refresh project/episodes only after successful apply.
+
+- [ ] **Step 8: Run focused tests and lint**
+
+Run: `uv run pytest tests/test_gui_workflow_integration.py tests/test_gui_widgets.py tests/test_gui_forms.py tests/test_gui_episode_service.py -q`
+
+Expected: PASS with no real provider/media/network usage.
+
+Run: `uv run ruff check src/tenmin/gui tests/test_gui_workflow_integration.py tests/test_gui_widgets.py`
+
+Expected: no errors.
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add src/tenmin/gui/episode_dialog.py src/tenmin/gui/import_preview_worker.py src/tenmin/gui/main_window.py tests/test_gui_workflow_integration.py tests/test_gui_widgets.py
+git commit -m "feat(gui): connect project and episode workflows"
+```
+
+## Task 11: End-to-end GUI smoke test and full verification
 
 **Files:**
 - Modify: `tests/test_gui_app.py`
+- Modify: `tests/test_gui_workflow_integration.py`
 - Add a local test fixture only under `tests/fixtures/gui/` if a real tiny video is needed
 - No external API-key test
 
@@ -1007,6 +1081,9 @@ Test:
 
 - open app;
 - discover a fake project;
+- create a project from the UI;
+- register an episode through the UI;
+- save a common config value;
 - select project;
 - render episode card;
 - start fake pipeline;
@@ -1018,7 +1095,7 @@ Do not test provider/network calls in this smoke test.
 
 - [ ] **Step 2: Run focused GUI test suite**
 
-Run: `PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_gui_app.py tests/test_gui_project_store.py tests/test_gui_episode_service.py tests/test_gui_pipeline_worker.py tests/test_gui_widgets.py tests/test_gui_forms.py tests/test_gui_pipeline_controller.py tests/test_gui_project_actions.py tests/test_gui_cli_entry.py -q`
+Run: `PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_gui_app.py tests/test_gui_project_store.py tests/test_gui_episode_service.py tests/test_gui_pipeline_worker.py tests/test_gui_widgets.py tests/test_gui_forms.py tests/test_gui_pipeline_controller.py tests/test_gui_project_actions.py tests/test_gui_cli_entry.py tests/test_gui_workflow_integration.py -q`
 
 Expected: PASS.
 
