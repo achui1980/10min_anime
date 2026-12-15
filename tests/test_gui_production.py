@@ -9,6 +9,7 @@ from tenmin.config import load_project
 from tenmin.gui.episode_service import EpisodeService
 from tenmin.gui.main_window import MainWindow
 from tenmin.gui.project_store import ProjectStore
+from tenmin.importer import ImportItem, ImportPlan, Pair, RangePreview
 from tenmin.pipeline import Paths
 
 
@@ -351,3 +352,59 @@ def test_close_waits_for_one_click_worker_cleanup(production, monkeypatch):
     assert window.isVisible() and not window.production_panel.start_button.isEnabled()
     queue.run()
     assert not window.isVisible() and not window.controller.workers_pending
+
+
+@pytest.mark.parametrize("result", ["cancel", "confirm", "dialog_error", "apply_error", "empty"])
+@drain_workers_after
+def test_import_confirmation_stays_busy_after_worker_finished(production, monkeypatch, result):
+    window, record, video, queue, _ = production
+    panel = window.production_panel
+    panel.video_edit.setText(str(video))
+    workers = []
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: str(video.parent))
+    monkeypatch.setattr("tenmin.gui.main_window.ImportPreviewWorker.start",
+                        lambda worker: workers.append(worker))
+    window.import_directory_button.click()
+    worker = workers[0]
+    plan = ImportPlan(items=[] if result == "empty" else [
+        ImportItem(2, Pair(video, video.with_suffix(".srt")), False,
+                   RangePreview(None, None, None, None)),
+    ])
+    before = record.project_file.read_bytes()
+    observed = []
+
+    def confirm(*_args):
+        # QThread.finished can be delivered by the modal dialog's nested event loop.
+        worker.finished.emit()
+        assert window.import_thread is None
+        panel.start_requested.emit(10, video, False)
+        observed.append((
+            record.project_file.read_bytes() == before, len(queue.workers),
+            panel.start_button.isEnabled(), window.import_directory_button.isEnabled(),
+        ))
+        if result == "dialog_error":
+            raise ValueError("模拟确认失败")
+        return (QMessageBox.StandardButton.No if result == "cancel"
+                else QMessageBox.StandardButton.Yes)
+
+    def apply(_plan):
+        assert not panel.start_button.isEnabled()
+        if result == "apply_error":
+            raise ValueError("模拟导入失败")
+        return EpisodeService(record.project_file).register(episode=2, video=video)
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    monkeypatch.setattr(QMessageBox, "information", confirm)
+    monkeypatch.setattr(worker.service, "apply_import_plan", apply)
+    worker.plan_ready.emit(plan)
+    assert observed == [(True, 0, False, False)], window.detail_error.text()
+    assert not queue.workers
+    assert panel.start_button.isEnabled()
+    assert window.import_directory_button.isEnabled()
+    if result != "confirm":
+        assert record.project_file.read_bytes() == before
+    else:
+        assert [e.number for e in load_project(record.project_file).episodes] == [2]
+    # All return/error paths must release the preview lifetime guard for a retry.
+    panel.start_button.click()
+    assert len(queue.workers) == 1

@@ -48,6 +48,7 @@ class MainWindow(QMainWindow):
         self._states: dict[tuple[Path, int], tuple[str, str]] = {}
         self.work_dir = Path(work_dir)
         self.import_thread: ImportPreviewWorker | None = None
+        self._import_preview_active = False
         self._import_service: EpisodeService | None = None
         self._close_after_worker_finished = False
         self._selection_generation = 0
@@ -224,6 +225,10 @@ class MainWindow(QMainWindow):
         ):
             self.detail_error.setText("项目已切换或正在运行，导入预览已取消；请重新预览。")
             return
+        # Worker completion can arrive inside a modal dialog's nested event loop.
+        # Keep submissions blocked until confirmation and application both exit.
+        self._import_preview_active = True
+        self._running_changed(self.controller.running)
         try:
             cfg = service.load()
             lines = render_preview(plan, op_length=cfg.credits.op_length)
@@ -247,13 +252,16 @@ class MainWindow(QMainWindow):
                 self.detail_error.setText("项目已切换或正在运行，导入已取消；请重新预览。")
                 return
             service.apply_import_plan(plan)
+            self._refresh_cards()
         except Exception as error:
             self.detail_error.setText(f"无法导入：{error}。请检查文件和配置后重试。")
             return
-        self._refresh_cards()
+        finally:
+            self._import_preview_active = False
+            self._running_changed(self.controller.running)
 
     def closeEvent(self, event) -> None:
-        if self.import_thread is not None:
+        if self.import_thread is not None or self._import_preview_active:
             self.detail_error.setText("导入预览仍在运行，请等待完成后关闭。")
             event.ignore()
             return
@@ -429,7 +437,8 @@ class MainWindow(QMainWindow):
     def _submission_busy(self) -> bool:
         return (
             self.controller.running or self.controller.workers_pending
-            or self.import_thread is not None or self._close_after_worker_finished
+            or self.import_thread is not None or self._import_preview_active
+            or self._close_after_worker_finished
         )
 
     def _start_production(self, episode: int, video: Path, force: bool) -> None:
