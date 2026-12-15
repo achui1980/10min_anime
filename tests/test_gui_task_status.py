@@ -89,6 +89,37 @@ def test_status_zero_total_and_hidden_check_do_not_invent_progress(qtbot, tmp_pa
     assert panel.detail_label.text() == "等待模型响应"
 
 
+@pytest.mark.parametrize("empty_total", [0, -1])
+@pytest.mark.parametrize("current,total,label,expected", [
+    (0, 0, "等待模型返回", "等待模型返回"),
+    (3, 8, "第三段完成", "已完成 3/8 · 第三段完成"),
+    (3, 8, "", "已完成 3/8"),
+])
+def test_panel_keeps_same_stage_meaningful_detail_after_empty_substep(
+    qtbot, tmp_path, current, total, label, expected, empty_total,
+):
+    panel = make_panel(qtbot)
+    state = RunState()
+    context = RunContext(tmp_path / "project.yaml", "番剧", 2, ("script",))
+    state.begin(context)
+    state.substep("script", current, total, label)
+    panel.render(state)
+    assert panel.detail_label.text() == expected
+
+    state.substep("script", 0, empty_total, "")
+    panel.render(state)
+    assert panel.detail_label.text() == expected
+
+    state.substep("check", 1, 2, "隐藏")
+    panel.render(state)
+    assert panel.detail_label.text() == expected
+    assert tuple(panel.stage_labels) == ("script",)
+
+    state.begin(context)
+    panel.render(state)
+    assert panel.detail_label.text() == ""
+
+
 @pytest.mark.parametrize("result, kwargs, expected", [
     ("success", {}, "制作成功"),
     ("success", {"warnings": ("提示",)}, "有警告"),

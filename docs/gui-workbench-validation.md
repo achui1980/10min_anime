@@ -116,11 +116,33 @@ check 默认关/开/显式 only、旧报告不等于本次检查成功、警告�
 QT_QPA_PLATFORM=offscreen uv run pytest tests/test_gui_workbench.py tests/test_gui_production.py tests/test_gui_pipeline_controller.py tests/test_gui_workflow_integration.py tests/test_gui_project_actions.py -q
 ```
 
-最终结果：`111 passed in 4.09s`。不修改 controller、流水线、CLI、配置模型或依赖。
+Task 3 当时结果：`111 passed in 4.09s`。不修改 controller、流水线、CLI、配置模型或依赖。
 
 ```bash
 QT_QPA_PLATFORM=offscreen uv run pytest tests/ -q
 ```
 
-最终全量默认结果：`4580 passed, 62 skipped in 45.96s`，无失败，未报告警告。
-已修改 Python 文件按项目配置执行 `ruff check` 通过，`rtk git diff --check` 通过。
+Task 3 当时全量默认结果：`4580 passed, 62 skipped in 45.96s`，无失败，未报告警告。
+当时较窄范围的 `ruff check` 通过不代表整个改版分支通过；最终审查发现 Task 1 测试仍有三处
+lint 错误，见下面修复波次的新验证。
+
+## 最终审查修复波次（基于 `0588e20`）
+
+- M1：只调整测试导入顺序及两处超长行；下列完整 GUI/test lint 范围通过。
+- M2：空标签且 total 非正的 substep 不再覆盖最近有效子步骤的文字或计数；状态投影仍为纯逻辑，
+  面板渲染不变。新增状态及真实面板各六例，覆盖文字、正计数（含无标签）、同阶段 total 为
+  0/-1 的空事件、隐藏阶段事件及下一次接受运行时清空。
+- 实际 RED：实现修改前，新增回归 `12 failed in 0.43s`，状态被清空/覆盖、面板显示空字符串。
+
+```bash
+QT_QPA_PLATFORM=offscreen uv run pytest tests/test_gui_run_state.py tests/test_gui_task_status.py -k 'same_stage' -q
+QT_QPA_PLATFORM=offscreen uv run pytest tests/test_gui_run_state.py tests/test_gui_task_status.py tests/test_gui_pipeline_controller.py tests/test_gui_production.py -q
+rtk uv run ruff check src/tenmin/gui tests/test_gui_run_state.py tests/test_gui_task_status.py tests/test_gui_workbench.py tests/test_gui_production.py tests/test_gui_pipeline_controller.py tests/test_gui_widgets.py tests/test_gui_forms.py tests/test_gui_project_store.py tests/manual/gui_workbench_preview.py
+QT_QPA_PLATFORM=offscreen uv run pytest tests/ -q
+rtk git diff --check
+```
+
+修复后四文件覆盖测试：`130 passed in 6.19s`；完整 lint：`All checks passed!`；
+本波次全量默认测试（执行一次）：`4592 passed, 62 skipped in 45.88s`，无失败；diff 检查通过。
+这些结果针对本波次修改后的代码，不沿用旧 HEAD 的测试结论。本波次未重新进行原生验收；
+上文原生截图仅为历史限定证据，OS 输入/AX/物理滚动及放大模式 1200×820 的限制不变。

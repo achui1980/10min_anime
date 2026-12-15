@@ -74,12 +74,11 @@ class RunState:
 
     def substep(self, stage: str, current: int, total: int, label: str) -> None:
         row = self._event_row(stage)
-        if row is not None:
+        if row is not None and (label or total > 0):
             row.current = current
             row.total = total
             row.detail = label
-            if label or total > 0:
-                self.detail_stage = stage
+            self.detail_stage = stage
 
     def request_stop(self) -> None:
         if self.phase in {"running", "stopping"}:

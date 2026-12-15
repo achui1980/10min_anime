@@ -412,7 +412,9 @@ def test_close_cancels_then_waits_for_worker_finished(project, monkeypatch, qtbo
     worker = queue.workers[0]
     stop_requests = []
     try:
-        window.controller.stop_requested.connect(lambda: stop_requests.append(worker._stop_requested))
+        window.controller.stop_requested.connect(
+            lambda: stop_requests.append(worker._stop_requested),
+        )
         window.close()
         assert window.isVisible()
         assert worker._stop_requested

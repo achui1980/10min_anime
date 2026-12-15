@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from tenmin.gui.run_state import RunContext, RunState, StageState, STAGE_LABELS
+from tenmin.gui.run_state import STAGE_LABELS, RunContext, RunState, StageState
 
 
 def test_out_of_order_events_do_not_invent_completion():
@@ -85,6 +85,31 @@ def test_substeps_retain_counts_without_promoting_rows_and_track_latest_detail()
     assert state.detail_stage == "voice"
 
 
+@pytest.mark.parametrize("empty_total", [0, -1])
+@pytest.mark.parametrize("current,total,label", [
+    (0, 0, "等待模型返回"),
+    (3, 8, "第三段完成"),
+    (3, 8, ""),
+])
+def test_same_stage_empty_substep_preserves_meaningful_detail(current, total, label, empty_total):
+    state = RunState()
+    context = RunContext(Path("project.yaml"), "A", 2, ("script",))
+    state.begin(context)
+    state.substep("script", current, total, label)
+    state.substep("script", 0, empty_total, "")
+    assert state.detail_stage == "script"
+    assert state.stages["script"] == StageState("pending", current, total, label)
+
+    state.substep("check", 1, 2, "隐藏")
+    assert list(state.stages) == ["script"]
+    assert state.detail_stage == "script"
+    assert state.stages["script"] == StageState("pending", current, total, label)
+
+    state.begin(context)
+    assert state.detail_stage is None
+    assert state.stages["script"] == StageState()
+
+
 @pytest.mark.parametrize("result,active_status", [("failed", "failed"), ("stopped", "stopped")])
 def test_failure_and_stop_only_change_active_rows(result, active_status):
     state = RunState()
@@ -139,7 +164,9 @@ def test_success_classification_uses_current_run_check_evidence(
         assert "check" not in state.stages
 
 
-@pytest.mark.parametrize("phase", ["idle", "success", "warnings", "check_incomplete", "failed", "stopped"])
+@pytest.mark.parametrize(
+    "phase", ["idle", "success", "warnings", "check_incomplete", "failed", "stopped"],
+)
 def test_events_are_ignored_outside_active_run_but_cleanup_is_independent(phase):
     state = RunState()
     if phase != "idle":
