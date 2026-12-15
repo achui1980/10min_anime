@@ -97,6 +97,82 @@ def test_controller_lazy_resources_and_run_args(
     assert not controller.running
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("force", [False, True])
+def test_controller_default_run_respects_check_config(
+    project, monkeypatch, qtbot, enabled, force
+):
+    import tenmin.gui.pipeline_controller as module
+
+    with project.project_file.open("a", encoding="utf-8") as stream:
+        stream.write(f"content_check:\n  enabled: {str(enabled).lower()}\n")
+    queue = Queue()
+    controller = PipelineController(pool=queue)
+    calls = []
+    closed = []
+
+    class Provider:
+        async def aclose(self):
+            closed.append(True)
+
+    provider = Provider()
+    tts = object()
+    monkeypatch.setattr(module, "build_provider", lambda *_: provider)
+    monkeypatch.setattr(module, "build_tts_engine", lambda *_: tts)
+
+    async def run(_cfg, actual_provider, **kwargs):
+        assert actual_provider is provider
+        calls.append(kwargs)
+        return ["warning"]
+
+    monkeypatch.setattr(module, "run_pipeline", run)
+    assert controller.start_project_run(project.project_file, 2, None, force)
+    with qtbot.waitSignal(controller.succeeded) as completed:
+        queue.run()
+    assert calls[0]["only"] is None
+    assert calls[0]["episode"] == 2
+    assert calls[0]["force"] is force
+    assert calls[0]["tts_engine"] is tts
+    outcome = completed.args[0]
+    expected = (
+        "ingest", "translate", "signals", "script", "docgen", "voice",
+        "timeline", "audio", "render",
+    )
+    assert outcome.stages == expected + (("check",) if enabled else ())
+    assert outcome.warnings == ["warning"]
+    assert closed == [True]
+    assert not controller.running
+
+
+def test_controller_explicit_check_ignores_disabled_default(project, monkeypatch, qtbot):
+    import tenmin.gui.pipeline_controller as module
+
+    with project.project_file.open("a", encoding="utf-8") as stream:
+        stream.write("content_check:\n  enabled: false\n")
+    queue = Queue()
+    controller = PipelineController(pool=queue)
+    calls = []
+
+    def unexpected_resource(*_args):
+        pytest.fail("check-only run must not construct LLM or TTS resources")
+
+    monkeypatch.setattr(module, "build_provider", unexpected_resource)
+    monkeypatch.setattr(module, "build_tts_engine", unexpected_resource)
+
+    async def run(_cfg, provider, **kwargs):
+        assert provider is None
+        calls.append(kwargs)
+        return []
+
+    monkeypatch.setattr(module, "run_pipeline", run)
+    assert controller.start_project_run(project.project_file, 2, ["check"], False)
+    with qtbot.waitSignal(controller.succeeded) as completed:
+        queue.run()
+    assert calls[0]["only"] == ["check"]
+    assert calls[0]["tts_engine"] is None
+    assert completed.args[0].stages == ("check",)
+
+
 def test_failures_stop_and_global_lock_release(project, monkeypatch, qtbot):
     import tenmin.gui.pipeline_controller as module
 

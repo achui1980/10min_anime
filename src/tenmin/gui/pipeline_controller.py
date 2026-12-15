@@ -12,7 +12,7 @@ from PySide6.QtCore import QObject, QThreadPool, Signal
 from tenmin.cli import PIPELINE_ERRORS
 from tenmin.config import Settings, load_project
 from tenmin.gui.pipeline_worker import PipelineTaskLock, PipelineWorker
-from tenmin.pipeline import STAGES, run_pipeline
+from tenmin.pipeline import STAGES, resolve_stages, run_pipeline
 from tenmin.render.tts import build_tts_engine
 from tenmin.script.llm import build_provider
 
@@ -65,7 +65,9 @@ class PipelineController(QObject):
     def workers_pending(self) -> bool:
         return bool(self._workers)
 
-    def start_project_run(self, project_file, episode, stages, force) -> bool:
+    def start_project_run(
+        self, project_file, episode, stages: list[str] | None, force
+    ) -> bool:
         owner = uuid4().hex
         if not _lock.try_acquire(owner):
             self.rejected.emit("已有任务正在运行，请等待结束")
@@ -75,9 +77,14 @@ class PipelineController(QObject):
         self.episode = None
         try:
             cfg = load_project(Path(project_file))
-            selected = list(stages)
-            if not selected or any(stage not in STAGES for stage in selected):
+            only = None if stages is None else list(stages)
+            if only is not None and (not only or any(stage not in STAGES for stage in only)):
                 raise ValueError("请选择有效的流水线阶段")
+            selected = resolve_stages(only=only)
+            expected = tuple(
+                stage for stage in selected
+                if stage != "check" or only is not None or cfg.content_check.enabled
+            )
             target = next((item for item in cfg.episodes if item.number == episode), None)
             if target is None or not target.has_source:
                 raise ValueError("所选集不存在或尚未登记视频")
@@ -93,12 +100,12 @@ class PipelineController(QObject):
                         provider = build_provider(cfg.llm, Settings())
                     tts = build_tts_engine(cfg.render) if "voice" in selected else None
                     warnings = await run_pipeline(
-                        cfg, provider, only=selected, force=force, episode=episode,
+                        cfg, provider, only=only, force=force, episode=episode,
                         tts_engine=tts, reporter=reporter, check_results=check_results,
                         check_errors=self.check_errors,
                     )
                     return RunOutcome(
-                        Path(project_file), episode, warnings, check_results, tuple(selected)
+                        Path(project_file), episode, warnings, check_results, expected
                     )
                 finally:
                     close = getattr(provider, "aclose", None)
