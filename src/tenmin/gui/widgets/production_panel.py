@@ -60,6 +60,7 @@ class ProductionPanel(QWidget):
         self.episode_spin.setAccessibleName("确认制作集数")
         self.episode_spin.setToolTip("请确认视频对应的集号，登记与制作都使用此集号")
         fields = QFormLayout()
+        fields.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         fields.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
         fields.setSpacing(8)
         fields.addRow("视频", chooser)

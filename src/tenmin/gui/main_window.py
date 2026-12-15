@@ -7,12 +7,14 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
+    QHBoxLayout,
     QLabel,
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
@@ -27,11 +29,14 @@ from tenmin.gui.import_preview_worker import ImportPreviewWorker
 from tenmin.gui.pipeline_controller import PipelineController
 from tenmin.gui.project_store import ProjectRecord, ProjectStore
 from tenmin.gui.project_wizard import ProjectWizard
+from tenmin.gui.run_state import RunContext, RunState
+from tenmin.gui.theme import apply_workbench_theme
 from tenmin.gui.widgets.episode_list import EpisodeCard
 from tenmin.gui.widgets.log_panel import LogPanel
 from tenmin.gui.widgets.production_panel import ProductionPanel
 from tenmin.gui.widgets.project_list import ProjectList
 from tenmin.gui.widgets.run_panel import RunPanel
+from tenmin.gui.widgets.task_status import TaskStatusPanel
 from tenmin.importer import render_preview
 
 
@@ -43,7 +48,10 @@ class MainWindow(QMainWindow):
     def __init__(self, work_dir: Path = Path("work")) -> None:
         super().__init__()
         self.setWindowTitle("Tenmin")
+        self.resize(1200, 820)
+        self.setMinimumSize(1000, 700)
         self.controller = PipelineController(self)
+        self.task_state = RunState()
         self._record: ProjectRecord | None = None
         self._states: dict[tuple[Path, int], tuple[str, str]] = {}
         self.work_dir = Path(work_dir)
@@ -60,24 +68,38 @@ class MainWindow(QMainWindow):
         self.project_list.trash_requested.connect(self._trash_project)
         self.detail_tabs = QTabWidget(self)
         self.episodes_page = QWidget(self)
-        episodes_layout = QVBoxLayout(self.episodes_page)
-        self.production_panel = ProductionPanel(self.episodes_page)
+        episodes_layout = QHBoxLayout(self.episodes_page)
+        episodes_layout.setContentsMargins(8, 8, 8, 8)
+        episodes_layout.setSpacing(16)
+        center = QWidget(self.episodes_page)
+        center_layout = QVBoxLayout(center)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+        center_layout.setSpacing(16)
+        self.production_panel = ProductionPanel(center)
         self.production_panel.start_requested.connect(self._start_production)
         self.production_panel.stop_requested.connect(self.controller.stop)
-        episodes_layout.addWidget(self.production_panel)
+        center_layout.addWidget(self.production_panel)
+        management = QHBoxLayout()
+        episode_title = QLabel("剧集管理", center)
+        episode_title.setProperty("textRole", "heading")
+        management.addWidget(episode_title, 1)
         self.episode_container = QWidget(self.episodes_page)
         self.episode_layout = QVBoxLayout(self.episode_container)
+        self.episode_layout.setContentsMargins(0, 0, 0, 0)
+        self.episode_layout.setSpacing(16)
         self.add_episode_button = QPushButton("添加剧集", self.episode_container)
         self.import_directory_button = QPushButton("导入目录", self.episode_container)
         self.add_episode_button.clicked.connect(self._add_episode)
         self.import_directory_button.clicked.connect(self._import_directory)
-        self.episode_layout.addWidget(self.add_episode_button)
-        self.episode_layout.addWidget(self.import_directory_button)
+        management.addWidget(self.add_episode_button)
+        management.addWidget(self.import_directory_button)
+        center_layout.addLayout(management)
+        self.empty_guidance = QLabel(center)
+        self.empty_guidance.setWordWrap(True)
+        self.empty_guidance.setProperty("textRole", "secondary")
+        center_layout.addWidget(self.empty_guidance)
         self.episode_layout.addStretch()
-        scroll = QScrollArea(self.episodes_page)
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.episode_container)
-        episodes_layout.addWidget(scroll, 1)
+        center_layout.addWidget(self.episode_container)
         self.run_panel = RunPanel(parent=self.episodes_page)
         self.run_panel.start_requested.connect(self._start_run)
         self.run_panel.stop_requested.connect(self.controller.stop)
@@ -85,45 +107,89 @@ class MainWindow(QMainWindow):
         self.advanced_toggle.setCheckable(True)
         self.advanced_toggle.toggled.connect(self.run_panel.setVisible)
         self.run_panel.hide()
-        episodes_layout.addWidget(self.advanced_toggle)
-        episodes_layout.addWidget(self.run_panel)
-        self.detail_tabs.addTab(self.episodes_page, "剧集")
+        center_layout.addWidget(self.advanced_toggle)
+        center_layout.addWidget(self.run_panel)
+        center_layout.addStretch()
+        self.production_scroll = self._scroll(center)
+        self.task_status = TaskStatusPanel(self.episodes_page)
+        self.task_status.log_requested.connect(self._open_task_log)
+        self.status_scroll = self._scroll(self.task_status)
+        self.status_scroll.setMinimumWidth(240)
+        workspace = QSplitter(self.episodes_page)
+        workspace.setChildrenCollapsible(False)
+        workspace.addWidget(self.production_scroll)
+        workspace.addWidget(self.status_scroll)
+        workspace.setStretchFactor(0, 1)
+        workspace.setSizes([600, 280])
+        episodes_layout.addWidget(workspace)
+        self.detail_tabs.addTab(self.episodes_page, "制作与剧集")
         self.settings_page = QWidget(self)
         self.settings_layout = QVBoxLayout(self.settings_page)
         self.settings_label = QLabel("请选择项目", self.settings_page)
         self.settings_label.setWordWrap(True)
         self.settings_layout.addWidget(self.settings_label)
         self.config_form: CommonConfigForm | None = None
-        self.detail_tabs.addTab(self.settings_page, "项目设置")
+        self.settings_scroll = self._scroll(self.settings_page)
+        self.detail_tabs.addTab(self.settings_scroll, "项目设置")
         self.log_page = QWidget(self)
         self.log_layout = QVBoxLayout(self.log_page)
+        self.log_identity = QLabel(self.log_page)
+        self.log_identity.setWordWrap(True)
+        self.log_identity.setTextFormat(Qt.TextFormat.PlainText)
+        self.log_layout.addWidget(self.log_identity)
         self.log_error = QLabel(self.log_page)
         self.log_error.setWordWrap(True)
         self.log_layout.addWidget(self.log_error)
         self.log_panel: LogPanel | None = None
-        self.detail_tabs.addTab(self.log_page, "日志")
+        self.detail_tabs.addTab(self.log_page, "运行日志")
         self.episode_cards: list[EpisodeCard] = []
         self.detail_error = QLabel(self)
         self.detail_error.setWordWrap(True)
         detail = QWidget(self)
         detail_layout = QVBoxLayout(detail)
+        detail_layout.setContentsMargins(16, 16, 16, 16)
+        detail_layout.setSpacing(16)
+        header = QHBoxLayout()
+        heading = QVBoxLayout()
+        self.show_title = QLabel("选择番剧，开始制作", detail)
+        self.show_title.setProperty("textRole", "title")
+        self.show_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.show_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.show_description = QLabel("选择视频，确认集数，即可开始制作。", detail)
+        self.show_description.setWordWrap(True)
+        self.show_description.setProperty("textRole", "secondary")
+        self.show_description.setTextFormat(Qt.TextFormat.PlainText)
+        heading.addWidget(self.show_title)
+        heading.addWidget(self.show_description)
+        header.addLayout(heading, 1)
+        self.settings_button = QPushButton("项目设置", detail)
+        self.settings_button.setAccessibleName("打开当前番剧的项目设置")
+        self.settings_button.clicked.connect(
+            lambda: self.detail_tabs.setCurrentWidget(self.settings_scroll)
+        )
+        header.addWidget(self.settings_button)
+        detail_layout.addLayout(header)
+        self.detail_error.setProperty("textRole", "error")
         detail_layout.addWidget(self.detail_error)
-        detail_layout.addWidget(self.detail_tabs)
+        detail_layout.addWidget(self.detail_tabs, 1)
         splitter = QSplitter(self)
         splitter.addWidget(self.project_list)
         splitter.addWidget(detail)
+        splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(1, 1)
+        splitter.setSizes([240, 960])
         self.setCentralWidget(splitter)
+        self.detail_tabs.currentChanged.connect(self._destination_changed)
         self.project_list.list_widget.currentItemChanged.connect(self._project_selection_changed)
         self.artifact_open_requested.connect(self._open_artifact)
         self.controller.running_changed.connect(self._running_changed)
+        self.controller.run_prepared.connect(self._prepared)
+        self.controller.stop_requested.connect(self._stop_requested)
         self.controller.worker_finished.connect(self._worker_finished)
         self.controller.stage_started.connect(self._stage_started)
-        self.controller.stage_skipped.connect(lambda stage: self._log(f"跳过阶段：{stage}"))
-        self.controller.stage_done.connect(lambda stage: self._log(f"完成阶段：{stage}"))
-        self.controller.substep.connect(
-            lambda stage, current, total, label: self._log(f"{stage} {current}/{total}：{label}")
-        )
+        self.controller.stage_skipped.connect(self._stage_skipped)
+        self.controller.stage_done.connect(self._stage_done)
+        self.controller.substep.connect(self._substep)
         self.controller.episode_started.connect(
             lambda number, index, total: self._log(f"开始第 {number} 集 ({index}/{total})")
         )
@@ -134,8 +200,22 @@ class MainWindow(QMainWindow):
         self.controller.failed.connect(self._failed)
         self.controller.rejected.connect(self.detail_error.setText)
         self.controller.stopped.connect(self._stopped)
+        apply_workbench_theme(self)
+        self.setTabOrder(self.production_panel.video_edit, self.production_panel.choose_button)
+        self.setTabOrder(self.production_panel.choose_button, self.production_panel.episode_spin)
+        self.setTabOrder(self.production_panel.episode_spin, self.production_panel.force_checkbox)
+        self.setTabOrder(self.production_panel.force_checkbox, self.production_panel.start_button)
+        self.setTabOrder(self.production_panel.start_button, self.production_panel.stop_button)
         self.project_list.refresh()
+        self._clear_project()
         self._running_changed(False)
+
+    def _scroll(self, widget: QWidget) -> QScrollArea:
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(widget)
+        scroll.setMinimumWidth(0)
+        return scroll
 
     def refresh_projects(self, work_dir: Path) -> None:
         """Refresh the project list and display invalid project configuration errors."""
@@ -323,6 +403,12 @@ class MainWindow(QMainWindow):
         self._selection_generation += 1
         self.production_panel.clear()
         self._record = None
+        self.show_title.setText("选择番剧，开始制作")
+        self.show_title.setToolTip("")
+        self.show_description.setText("选择视频，确认集数，即可开始制作。")
+        self.empty_guidance.setText("请先在左侧选择番剧；还没有项目时，点击「新建项目」。")
+        self.empty_guidance.show()
+        self.settings_button.setEnabled(False)
         for card in self.episode_cards:
             self.episode_layout.removeWidget(card)
             card.deleteLater()
@@ -336,6 +422,7 @@ class MainWindow(QMainWindow):
         self.settings_label.setText("请选择项目")
         self.detail_error.clear()
         self.log_error.clear()
+        self.log_identity.clear()
         if self.log_panel is not None:
             self.log_layout.removeWidget(self.log_panel)
             self.log_panel.deleteLater()
@@ -350,6 +437,10 @@ class MainWindow(QMainWindow):
             self.detail_error.setText(f"无法加载项目：{error}")
             return
         self._record = record
+        self.show_title.setText(config.show)
+        self.show_title.setToolTip(config.show)
+        self.show_description.setText(f"{config.slug} · 选择视频，确认集数，即可开始制作。")
+        self.settings_button.setEnabled(True)
         try:
             self.config_form = CommonConfigForm(record.project_file, self.settings_page)
         except (OSError, ValueError) as error:
@@ -361,8 +452,36 @@ class MainWindow(QMainWindow):
         self._populate_cards(config)
         self.run_panel.set_episodes(episode.number for episode in config.episodes)
         self._running_changed(self.controller.running)
+        self._show_log(config.root / "gui.log")
+
+    def _destination_changed(self, _index: int) -> None:
+        if self.detail_tabs.currentWidget() is self.log_page and self._record is not None:
+            self._show_log(self._record.project_file.parent / "gui.log")
+
+    def _open_task_log(self, path: Path) -> None:
+        """Use the single log destination without changing selected-show identity."""
+        self.detail_tabs.setCurrentWidget(self.log_page)
+        self._show_log(path)
+
+    def _show_log(self, path: Path) -> None:
+        path = Path(path).resolve()
+        if self.log_panel is not None and self.log_panel.log_path == path:
+            return
+        if self.log_panel is not None:
+            self.log_layout.removeWidget(self.log_panel)
+            self.log_panel.deleteLater()
+            self.log_panel = None
+        context = self.task_state.context
+        show = (
+            context.show if context is not None
+            and path == (context.project_file.parent / "gui.log").resolve()
+            else self._record.show if self._record is not None else "运行任务"
+        )
+        self.log_identity.setText(f"{show}\n{path}")
+        self.log_identity.setToolTip(str(path))
+        self.log_error.clear()
         try:
-            self.log_panel = LogPanel(config.root / "gui.log", parent=self.log_page)
+            self.log_panel = LogPanel(path, parent=self.log_page)
         except (OSError, UnicodeError) as error:
             self.log_error.setText(f"无法读取日志：{error}")
             self.detail_error.setText(self.log_error.text())
@@ -372,6 +491,8 @@ class MainWindow(QMainWindow):
             self.log_layout.addWidget(self.log_panel)
 
     def _populate_cards(self, config) -> None:
+        self.empty_guidance.setText("还没有剧集。选择视频并点击「开始制作」，或添加剧集、导入目录。")
+        self.empty_guidance.setVisible(not config.episodes)
         for card in self.episode_cards:
             self.episode_layout.removeWidget(card)
             card.deleteLater()
@@ -405,6 +526,7 @@ class MainWindow(QMainWindow):
             self.detail_error.setText(f"无法重新加载项目：{error}")
 
     def _running_changed(self, running: bool) -> None:
+        self._render_task_status()
         busy = running or self._submission_busy()
         self.production_panel.set_state(
             project_selected=self._record is not None, busy=busy, running=running,
@@ -468,24 +590,73 @@ class MainWindow(QMainWindow):
             self._refresh_cards()
 
     def _stage_started(self, stage: str) -> None:
+        if self._owns_task():
+            self.task_state.stage_started(stage)
+            self._render_task_status()
         self._set_state(f"运行中：{stage}")
         self._log(f"开始阶段：{stage}")
+
+    def _owns_task(self) -> bool:
+        return (
+            self.task_state.context is not None
+            and self.controller.run_context is self.task_state.context
+        )
+
+    def _prepared(self, context: RunContext) -> None:
+        self.task_state.begin(context)
+        self.detail_error.clear()
+        self.task_status.render(self.task_state)
+
+    def _render_task_status(self) -> None:
+        self.task_state.set_cleanup(
+            self.controller.workers_pending and not self.controller.running
+        )
+        self.task_status.render(self.task_state)
+
+    def _stop_requested(self) -> None:
+        if self._owns_task():
+            self.task_state.request_stop()
+            self._render_task_status()
+
+    def _stage_done(self, stage: str) -> None:
+        if self._owns_task():
+            self.task_state.stage_done(stage)
+            self._render_task_status()
+        self._log(f"完成阶段：{stage}")
+
+    def _stage_skipped(self, stage: str) -> None:
+        if self._owns_task():
+            self.task_state.stage_skipped(stage)
+            self._render_task_status()
+        self._log(f"跳过阶段：{stage}")
+
+    def _substep(self, stage: str, current: int, total: int, label: str) -> None:
+        if self._owns_task():
+            self.task_state.substep(stage, current, total, label)
+            self._render_task_status()
+        self._log(f"{stage} {current}/{total}：{label}")
 
     def _log(self, message: str) -> None:
         if self.controller.project_file is None:
             return
         try:
-            if self._record and self._record.project_file == self.controller.project_file:
-                if self.log_panel is not None:
-                    self.log_panel.append(message)
+            log_path = (self.controller.project_file.parent / "gui.log").resolve()
+            if self.log_panel is not None and self.log_panel.log_path == log_path:
+                self.log_panel.append(message)
             else:
-                log_path = self.controller.project_file.parent / "gui.log"
                 with log_path.open("a", encoding="utf-8") as stream:
                     stream.write(message + "\n")
         except (OSError, UnicodeError) as error:
             self.log_error.setText(f"无法写入日志：{error}")
 
     def _succeeded(self, outcome) -> None:
+        if not self._owns_task():
+            return
+        self.task_state.finish(
+            result="success", warnings=tuple(outcome.warnings),
+            check_succeeded=outcome.episode in outcome.check_results,
+        )
+        self._render_task_status()
         if "check" in outcome.stages and outcome.episode not in outcome.check_results:
             state = "完成（检查未成功）"
         elif outcome.warnings:
@@ -499,10 +670,18 @@ class MainWindow(QMainWindow):
 
     def _failed(self, message: str) -> None:
         self.detail_error.setText(message)
+        if not self._owns_task():
+            return
+        self.task_state.finish(result="failed", message=message)
+        self._render_task_status()
         self._set_state("失败", message)
         self._log(message)
 
     def _stopped(self) -> None:
+        if not self._owns_task():
+            return
+        self.task_state.finish(result="stopped")
+        self._render_task_status()
         self._set_state("已停止")
         self._log("运行已停止")
 

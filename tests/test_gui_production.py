@@ -114,6 +114,240 @@ def test_one_click_registers_first_episode_and_runs_defaults(production, force, 
     assert opened == [QUrl.fromLocalFile(str(Paths(cfg.root).video(10)))]
 
 
+@drain_workers_after
+def test_accepted_production_prepares_status_before_worker_events(production):
+    window, record, video, queue, captured = production
+    window.production_panel.video_edit.setText(str(video))
+    window.production_panel.episode_spin.setValue(10)
+    window.production_panel.start_button.click()
+    assert window.task_state.context.project_file == record.project_file
+    assert window.task_state.context.episode == 10
+    assert window.task_state.stages["render"].status == "pending"
+    assert "check" not in window.task_state.stages
+    queue.run()
+    assert captured[0]["only"] is None
+    assert window.task_state.stages["render"].status == "completed"
+    assert window.task_state.stages["ingest"].status == "pending"
+    assert window.task_state.phase == "success"
+
+
+@drain_workers_after
+def test_forwarded_events_do_not_guess_progress_or_completion(production, qtbot):
+    window, _, video, queue, _ = production
+    window.production_panel.start_requested.emit(10, video, False)
+    signals = queue.workers[0].signals
+    signals.stage_started.emit("signals")
+    signals.stage_done.emit("signals")
+    signals.stage_skipped.emit("ingest")
+    signals.stage_started.emit("script")
+    signals.substep.emit("script", 2, 5, "已校验")
+    assert window.task_state.stages["signals"].status == "completed"
+    assert window.task_state.stages["translate"].status == "pending"
+    assert window.task_state.stages["ingest"].status == "reused"
+    assert "已完成 2/5" in window.task_status.detail_label.text()
+    before = window.task_status.detail_label.text()
+    qtbot.wait(80)
+    assert window.task_status.detail_label.text() == before
+    assert window.task_state.stages["script"].status == "running"
+    signals.substep.emit("script", 0, 0, "等待模型响应")
+    assert window.task_status.detail_label.text() == "等待模型响应"
+
+
+@drain_workers_after
+def test_switch_keeps_task_identity_and_logs_each_event_once(production):
+    window, record, video, queue, _ = production
+    window.production_panel.start_requested.emit(10, video, False)
+    other = ProjectStore(window.work_dir).create(slug="other", show="Other")
+    window._select_project(other)
+    assert window.show_title.text() == "Other"
+    assert window.config_form.project_file == other.project_file
+    assert not window.episode_cards and not window.production_panel.video_edit.text()
+    assert window.task_state.context.project_file == record.project_file
+    assert "Show" in window.task_status.identity_label.text()
+    assert "10" in window.task_status.identity_label.text()
+    queue.workers[0].signals.stage_skipped.emit("ingest")
+    assert not window.log_panel.recent_text.toPlainText()
+    window.task_status.log_button.click()
+    assert window._record == other
+    assert window.log_panel.log_path == record.project_file.parent / "gui.log"
+    assert window.detail_tabs.currentWidget() is window.log_page
+    assert "Show" in window.log_identity.text() and "Other" not in window.log_identity.text()
+    queue.run()
+    text = (record.project_file.parent / "gui.log").read_text()
+    assert text.count("跳过阶段：ingest") == 1
+    assert text.count("开始阶段：render") == 1
+    assert window.log_panel.recent_text.toPlainText().count("开始阶段：render") == 1
+    assert not (other.project_file.parent / "gui.log").exists()
+    window.detail_tabs.setCurrentWidget(window.episodes_page)
+    window.detail_tabs.setCurrentWidget(window.log_page)
+    assert window.log_panel.log_path == other.project_file.parent / "gui.log"
+    assert "Other" in window.log_identity.text()
+    context = window.task_state.context
+    window._clear_project()
+    assert window.task_state.context is context
+    assert window.task_state.phase == "success"
+    window.task_status.log_button.click()
+    assert window.log_panel.log_path == record.project_file.parent / "gui.log"
+    assert "Show" in window.log_identity.text()
+
+
+@pytest.mark.parametrize("terminal", ["failed", "stopped"])
+@drain_workers_after
+def test_terminal_preserves_rows_and_cleanup_lock(production, terminal):
+    window, _, video, queue, _ = production
+    window.production_panel.video_edit.setText(str(video))
+    window.production_panel.start_requested.emit(10, video, False)
+    signals = queue.workers[0].signals
+    signals.stage_done.emit("ingest")
+    signals.stage_started.emit("script")
+    if terminal == "stopped":
+        window.production_panel.stop_button.click()
+        assert window.task_state.phase == "stopping"
+        assert "正在停止" in window.task_status.summary_label.text()
+        signals.stopped.emit()
+    else:
+        signals.failed.emit(ValueError("合成失败"))
+    assert window.task_state.phase == terminal
+    assert window.task_state.stages["ingest"].status == "completed"
+    assert window.task_state.stages["script"].status == terminal
+    assert window.task_state.stages["render"].status == "pending"
+    assert window.task_state.cleanup_pending
+    assert "清理中" in window.task_status.cleanup_label.text()
+    assert not window.production_panel.start_button.isEnabled()
+    queue.run()
+    assert window.task_state.phase == terminal
+    assert not window.task_state.cleanup_pending
+    assert window.production_panel.start_button.isEnabled()
+
+
+@drain_workers_after
+def test_initialization_failure_and_invalid_retry_preserve_accepted_state(production, monkeypatch):
+    window, record, video, queue, _ = production
+    def fail(*_args):
+        raise ValueError("初始化没有密钥")
+    monkeypatch.setattr("tenmin.gui.pipeline_controller.build_provider", fail)
+    window.production_panel.start_requested.emit(10, video, False)
+    queue.run()
+    assert window.task_state.phase == "failed"
+    assert all(row.status == "pending" for row in window.task_state.stages.values())
+    assert "没有密钥" in window.task_status.summary_label.text()
+    context = window.task_state.context
+    assert not window.controller.start_project_run(record.project_file, 999, None, False)
+    assert window.task_state.context is context
+    assert "没有密钥" in window.task_status.summary_label.text()
+    window.production_panel.start_requested.emit(11, video, False)
+    assert window.task_state.context is not context
+    assert window.task_state.phase == "running"
+    assert not window.task_state.message and not window.task_status.detail_label.text()
+
+
+@drain_workers_after
+def test_completed_run_survives_unaccepted_validation_error(production):
+    window, record, video, queue, _ = production
+    window.production_panel.start_requested.emit(10, video, False)
+    queue.run()
+    context = window.task_state.context
+    summary = window.task_status.summary_label.text()
+    assert not window.controller.start_project_run(record.project_file, 10, [], False)
+    assert window.task_state.context is context
+    assert window.task_state.phase == "success"
+    assert window.task_status.summary_label.text() == summary
+    assert "有效" in window.detail_error.text()
+
+
+@drain_workers_after
+def test_relative_work_directory_keeps_displayed_log_identity(production, qtbot, monkeypatch):
+    original, record, video, queue, _ = production
+    monkeypatch.chdir(original.work_dir.parent)
+    window = MainWindow(Path("work"))
+    qtbot.addWidget(window)
+    window.project_list.list_widget.setCurrentRow(0)
+    window.production_panel.start_requested.emit(10, video, False)
+    assert "开始运行" in window.log_panel.recent_text.toPlainText()
+    queue.run()
+    text = (record.project_file.parent / "gui.log").read_text()
+    assert text.count("开始阶段：render") == 1
+    assert window.log_panel.recent_text.toPlainText().count("开始阶段：render") == 1
+    window._clear_project()
+    window.task_status.log_button.click()
+    assert "Show" in window.log_identity.text()
+    assert window.log_panel.log_path == record.project_file.parent / "gui.log"
+
+
+@drain_workers_after
+def test_compact_episode_actions_target_real_files_not_current_run_success(production):
+    window, record, video, _, _ = production
+    EpisodeService(record.project_file).register(episode=10, video=video)
+    paths = Paths(record.project_file.parent)
+    targets = [paths.video(10), paths.subtitles(10), paths.narration(10), paths.script(10),
+               paths.check_dir(10) / "report.html"]
+    for path in targets:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    window._refresh_cards()
+    window.artifact_open_requested.disconnect()
+    opened = []
+    window.artifact_open_requested.connect(opened.append)
+    card = window.episode_cards[0]
+    for kind in ("mp4", "subtitle", "narration", "script", "report"):
+        getattr(card, f"{kind}_button").click()
+    assert opened == targets
+    assert "尚无运行记录" in card.state_label.text()
+    assert window.task_state.context is None
+    assert window.empty_guidance.isHidden()
+
+
+@drain_workers_after
+def test_pool_submission_failure_has_prepared_task_but_no_guessed_stage(production, monkeypatch):
+    window, _, video, _, _ = production
+    def fail(_worker):
+        raise ValueError("线程池无法提交")
+    monkeypatch.setattr(window.controller._pool, "start", fail)
+    window.production_panel.start_requested.emit(10, video, False)
+    assert window.task_state.context.episode == 10
+    assert window.task_state.phase == "failed"
+    assert "无法提交" in window.task_status.summary_label.text()
+    assert all(row.status == "pending" for row in window.task_state.stages.values())
+    assert not window.task_state.cleanup_pending
+
+
+@pytest.mark.parametrize(
+    ("enabled", "only", "warnings", "check_result", "phase", "count"),
+    [(False, None, [], False, "success", 9),
+     (False, None, ["可重试警告"], False, "warnings", 9),
+     (True, None, ["检查失败"], False, "check_incomplete", 10),
+     (False, ["check"], [], False, "check_incomplete", 1),
+     (False, ["check"], [], True, "success", 1)],
+)
+@drain_workers_after
+def test_current_check_result_and_warnings_drive_summary(
+    production, monkeypatch, enabled, only, warnings, check_result, phase, count,
+):
+    window, record, video, queue, _ = production
+    EpisodeService(record.project_file).register(episode=10, video=video)
+    text = record.project_file.read_text()
+    if enabled:
+        text = text.replace("content_check:\n  enabled: false", "content_check:\n  enabled: true")
+    record.project_file.write_text(text)
+    old_report = Paths(record.project_file.parent).check_dir(10) / "report.html"
+    old_report.parent.mkdir(parents=True)
+    old_report.write_text("old report")
+    async def run(_cfg, _provider, **kwargs):
+        if check_result:
+            kwargs["check_results"][10] = object()
+            kwargs["reporter"].stage_done("check")
+        return warnings
+    monkeypatch.setattr("tenmin.gui.pipeline_controller.run_pipeline", run)
+    window.run_panel.start_requested.emit(10, only, False)
+    assert len(window.task_status.stage_labels) == count
+    queue.run()
+    assert window.task_state.phase == phase
+    assert len(window.task_state.stages) == count
+    if "render" in window.task_state.stages:
+        assert window.task_state.stages["render"].status == "pending"
+    assert window.episode_cards[0].report_button.isEnabled()
+
+
 def test_panel_guards_inputs_emission_and_clears_project(qtbot):
     from tenmin.gui.widgets.production_panel import ProductionPanel
 
@@ -196,11 +430,15 @@ def test_busy_direct_submission_does_not_change_yaml(production, busy):
         window._close_after_worker_finished = True
     window._running_changed(window.controller.running)
     original = record.project_file.read_bytes()
+    context = window.task_state.context
+    stages = {key: vars(value).copy() for key, value in window.task_state.stages.items()}
     panel.start_requested.emit(11, video, False)
     assert record.project_file.read_bytes() == original
     assert "等待" in window.detail_error.text()
     assert not panel.start_button.isEnabled()
     assert not window.run_panel.start_button.isEnabled()
+    assert window.task_state.context is context
+    assert {key: vars(value) for key, value in window.task_state.stages.items()} == stages
     if busy == "cleanup":
         queue.run()
         panel.video_edit.setText(str(video))
@@ -222,6 +460,8 @@ def test_other_window_lock_rejects_before_registration(production, qtbot, cleanu
     assert record.project_file.read_bytes() == original
     assert len(queue.workers) == 1
     assert "已有任务" in other.detail_error.text()
+    assert other.task_state.context is None
+    assert window.task_state.context.project_file == record.project_file
 
 
 @drain_workers_after
@@ -378,6 +618,7 @@ def test_import_confirmation_stays_busy_after_worker_finished(production, monkey
         worker.finished.emit()
         assert window.import_thread is None
         panel.start_requested.emit(10, video, False)
+        assert window.task_state.context is None
         observed.append((
             record.project_file.read_bytes() == before, len(queue.workers),
             panel.start_button.isEnabled(), window.import_directory_button.isEnabled(),
