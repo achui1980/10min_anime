@@ -2,9 +2,9 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 
 def _without_terminator(text: str) -> str:
@@ -22,15 +22,25 @@ class LogPanel(QWidget):
         self, log_path: Path, *, recent_lines: int = 100, parent: QWidget | None = None
     ) -> None:
         super().__init__(parent)
+        self.setProperty("surface", "card")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         if recent_lines < 1:
             raise ValueError("recent_lines must be positive")
         self.log_path = Path(log_path)
         self.recent_lines = recent_lines
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(8)
+        title = QLabel("运行日志", self)
+        title.setProperty("textRole", "heading")
+        layout.addWidget(title)
         self.recent_text = QPlainTextEdit(self)
+        self.recent_text.setAccessibleName("最近运行日志")
+        self.recent_text.setPlaceholderText("尚无日志，开始制作后在此记录运行事件。")
         self.recent_text.setReadOnly(True)
         self.recent_text.document().setMaximumBlockCount(recent_lines)
         self.full_text = QPlainTextEdit(self)
+        self.full_text.setAccessibleName("完整运行日志")
         self.full_text.setReadOnly(True)
         self.full_text.hide()
         self.expand_button = QPushButton("展开完整日志", self)

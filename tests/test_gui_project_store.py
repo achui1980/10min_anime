@@ -128,7 +128,7 @@ def test_main_window_refresh_shows_projects_and_surfaces_errors(qtbot, tmp_path:
 
     assert window.project_list.count() == 1
     item = window.project_list.item(0)
-    assert item.text() == "saijo — Saijo"
+    assert item.text() == "Saijo\nsaijo"
     assert item.data(Qt.ItemDataRole.UserRole) == ProjectRecord(
         slug="saijo", show="Saijo", project_file=project_dir / "project.yaml"
     )

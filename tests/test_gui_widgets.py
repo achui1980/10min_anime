@@ -19,6 +19,8 @@ def test_project_selection_refresh_and_actions(tmp_path, qtbot):
     qtbot.addWidget(panel)
     assert not hasattr(panel, "selection_cleared")
     panel.refresh()
+    assert panel.item(0).text() == "Show\nshow"
+    assert "Show" in panel.item(0).toolTip()
     with qtbot.waitSignal(panel.project_selected) as selected:
         panel.list_widget.setCurrentRow(0)
     assert selected.args == [record]
@@ -48,6 +50,8 @@ def test_episode_card_artifacts_and_status(tmp_path, qtbot):
     assert "失败" in card.state_label.text()
     assert "错误" in card.error_label.text()
     assert card.mp4_button.isEnabled()
+    assert card.mp4_button.text() == "打开成片"
+    assert card.error_label.wordWrap()
     for button in (
         card.subtitle_button,
         card.narration_button,
@@ -65,6 +69,8 @@ def test_run_panel_emits_selection_and_disables_active_controls(qtbot):
     qtbot.addWidget(panel)
     panel.set_episodes([2, 4])
     assert list(panel.stage_checkboxes) == list(STAGES)
+    assert panel.stage_checkboxes["ingest"].text() == "提取对白"
+    assert panel.stage_checkboxes["check"].text() == "检查成片"
     panel.episode_combo.setCurrentIndex(1)
     panel.stage_checkboxes[STAGES[0]].setChecked(False)
     panel.force_checkbox.setChecked(True)
@@ -239,3 +245,48 @@ def test_refresh_clears_detail_when_selected_project_disappears(tmp_path, qtbot)
     assert not window.run_panel.start_button.isEnabled()
     assert window.log_panel is None
     assert window.settings_label.text() == "请选择项目"
+
+
+def test_production_inputs_are_accessible_editable_and_keep_full_path(qtbot):
+    from tenmin.gui.widgets.production_panel import ProductionPanel
+
+    panel = ProductionPanel()
+    qtbot.addWidget(panel)
+    panel.set_state(project_selected=True, busy=False, running=False)
+    path = "/很长的中文视频路径/" * 20 + "第10集.mp4"
+    panel.video_edit.setText(path)
+    assert panel.video_edit.toolTip() == path
+    assert not panel.video_edit.isReadOnly()
+    for control in (panel.video_edit, panel.choose_button, panel.episode_spin,
+                    panel.force_checkbox, panel.start_button, panel.stop_button):
+        assert control.accessibleName()
+        assert control.toolTip()
+    assert not panel.force_checkbox.isChecked()
+    assert panel.minimumSizeHint().width() < 700
+
+
+def test_workbench_theme_is_window_scoped_and_keeps_system_font(qtbot, qapp):
+    from PySide6.QtGui import QFontInfo
+    from PySide6.QtWidgets import QWidget
+
+    from tenmin.gui.theme import apply_workbench_theme
+    from tenmin.gui.widgets.production_panel import ProductionPanel
+
+    window = ProductionPanel()
+    other = QWidget()
+    qtbot.addWidget(window)
+    qtbot.addWidget(other)
+    app_font, app_palette, app_style = qapp.font(), qapp.palette(), qapp.styleSheet()
+    other_font, other_palette = other.font(), other.palette()
+    apply_workbench_theme(window)
+    window.ensurePolished()
+    window.start_button.ensurePolished()
+    assert qapp.font() == app_font
+    assert qapp.palette() == app_palette
+    assert qapp.styleSheet() == app_style
+    assert other.font() == other_font
+    assert other.palette() == other_palette
+    assert window.font().family() == app_font.family()
+    assert QFontInfo(window.font()).pixelSize() >= 13
+    assert window.start_button.minimumSizeHint().height() >= 32
+    assert window.styleSheet()

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFormLayout,
+    QGroupBox,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -94,19 +95,37 @@ class CommonConfigForm(QWidget):
         self.subtitle_font_edit = QLineEdit(self)
         self.status_label = QLabel(self)
         self.status_label.setWordWrap(True)
-        self.save_button = QPushButton("保存", self)
-
-        fields = QFormLayout()
-        fields.addRow("LLM 提供方", self.provider_combo)
-        fields.addRow("模型", self.model_edit)
-        fields.addRow("配音", self.voice_edit)
-        fields.addRow("语速", self.rate_edit)
-        fields.addRow("字幕字体", self.subtitle_font_edit)
-        fields.addRow(self.hardsub_checkbox)
+        self.save_button = QPushButton("保存项目设置", self)
+        self.save_button.setProperty("actionRole", "primary")
         layout = QVBoxLayout(self)
-        layout.addLayout(fields)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(16)
+        explanation = QLabel(
+            "保存后回写当前项目 YAML；其他高级参数继续在 YAML 中修改。"
+            "API key 使用 .env 或环境变量。",
+            self,
+        )
+        explanation.setWordWrap(True)
+        explanation.setProperty("textRole", "secondary")
+        layout.addWidget(explanation)
+        for title, rows in (
+            ("解说模型", (("LLM 提供方", self.provider_combo), ("模型", self.model_edit))),
+            ("配音", (("声音", self.voice_edit), ("语速", self.rate_edit))),
+            ("字幕与片源", (("字幕字体", self.subtitle_font_edit), ("", self.hardsub_checkbox))),
+        ):
+            group = QGroupBox(title, self)
+            fields = QFormLayout(group)
+            fields.setSpacing(8)
+            fields.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+            for label, control in rows:
+                control.setAccessibleName(f"{title} · {label or '片源为硬字幕'}")
+                fields.addRow(label, control)
+            layout.addWidget(group)
+        self.rate_edit.setToolTip("带正负号的百分比，例如 +0% 或 -10%")
+        self.hardsub_checkbox.setToolTip("片源画面含硬字幕时启用 OCR，识别方式由项目 YAML 配置决定")
         layout.addWidget(self.status_label)
         layout.addWidget(self.save_button)
+        layout.addStretch()
         self.save_button.clicked.connect(self.save)
         self._load_values()
 

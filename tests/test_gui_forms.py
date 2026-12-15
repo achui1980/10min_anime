@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialogButtonBox
+from PySide6.QtWidgets import QDialogButtonBox, QGroupBox, QLabel
 
 from tenmin.config import load_project
 from tenmin.gui.config_form import CommonConfigForm, apply_common_config
@@ -82,6 +82,11 @@ def test_apply_common_config_does_not_write_invalid_updates(
 
 def test_common_config_form_saves_selected_values(qtbot, tmp_path: Path):
     record = ProjectStore(tmp_path).create(slug="sample", show="Sample")
+    record.project_file.write_text(
+        "show: Sample\nslug: sample\n"
+        "target_seconds: 321  # keep unrelated creative setting\n",
+        encoding="utf-8",
+    )
     form = CommonConfigForm(record.project_file)
     qtbot.addWidget(form)
     form.provider_combo.setCurrentIndex(form.provider_combo.findData("openai_compatible"))
@@ -100,6 +105,12 @@ def test_common_config_form_saves_selected_values(qtbot, tmp_path: Path):
     assert config.render.rate == "-5%"
     assert config.ocr.enabled is True
     assert config.render.subtitle_font_name == "Custom Font"
+    assert config.target_seconds == 321
+    assert "# keep unrelated creative setting" in record.project_file.read_text(encoding="utf-8")
+    assert {group.title() for group in form.findChildren(QGroupBox)} == {
+        "解说模型", "配音", "字幕与片源",
+    }
+    assert any("YAML" in label.text() for label in form.findChildren(QLabel))
 
 
 def test_project_wizard_exposes_fields_and_creates_using_valid_values(qtbot, tmp_path: Path):

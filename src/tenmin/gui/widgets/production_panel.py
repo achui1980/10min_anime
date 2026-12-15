@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -23,38 +24,64 @@ class ProductionPanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("productionPanel")
+        self.setProperty("surface", "card")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._project_selected = False
         self._busy = False
         self._running = False
         self._generation = 0
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("单集一键制作", self))
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(8)
+        title = QLabel("单集一键制作", self)
+        title.setProperty("textRole", "heading")
+        layout.addWidget(title)
         explanation = QLabel(
             "选择番剧、视频和集数，自动登记并制作成片；处理方式遵循项目配置。", self,
         )
         explanation.setWordWrap(True)
+        explanation.setProperty("textRole", "secondary")
         layout.addWidget(explanation)
         self.video_edit = QLineEdit(self)
+        self.video_edit.setPlaceholderText("选择或输入视频文件路径")
+        self.video_edit.setAccessibleName("视频文件路径")
+        self.video_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.choose_button = QPushButton("选择视频…", self)
+        self.choose_button.setAccessibleName("选择视频文件")
+        self.choose_button.setToolTip("打开系统文件选择器，选择本集视频")
         chooser = QWidget(self)
         chooser_layout = QHBoxLayout(chooser)
         chooser_layout.setContentsMargins(0, 0, 0, 0)
-        chooser_layout.addWidget(self.video_edit)
+        chooser_layout.addWidget(self.video_edit, 1)
         chooser_layout.addWidget(self.choose_button)
         self.episode_spin = QSpinBox(self)
         self.episode_spin.setRange(1, 999999)
+        self.episode_spin.setAccessibleName("确认制作集数")
+        self.episode_spin.setToolTip("请确认视频对应的集号，登记与制作都使用此集号")
         fields = QFormLayout()
+        fields.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        fields.setSpacing(8)
         fields.addRow("视频", chooser)
         fields.addRow("集数（请确认）", self.episode_spin)
         layout.addLayout(fields)
         self.force_checkbox = QCheckBox("强制重跑", self)
+        self.force_checkbox.setChecked(False)
+        self.force_checkbox.setAccessibleName("强制重跑所有制作步骤")
+        self.force_checkbox.setToolTip("默认复用已完成步骤；勾选等同于 --force")
         layout.addWidget(self.force_checkbox)
         reuse = QLabel("默认复用已完成步骤；勾选强制重跑等同于 --force。", self)
         reuse.setWordWrap(True)
+        reuse.setProperty("textRole", "secondary")
         layout.addWidget(reuse)
         controls = QHBoxLayout()
         self.start_button = QPushButton("开始制作", self)
+        self.start_button.setProperty("actionRole", "primary")
+        self.start_button.setAccessibleName("开始制作本集")
+        self.start_button.setToolTip("登记所选视频并按项目配置开始完整制作")
         self.stop_button = QPushButton("停止", self)
+        self.stop_button.setAccessibleName("停止当前制作任务")
+        self.stop_button.setToolTip("请求停止，待后台清理完成后可再次制作")
         controls.addWidget(self.start_button)
         controls.addWidget(self.stop_button)
         layout.addLayout(controls)
@@ -77,6 +104,7 @@ class ProductionPanel(QWidget):
         self.episode_spin.setValue(1)
 
     def _update_controls(self, *_args: object) -> None:
+        self.video_edit.setToolTip(self.video_edit.text() or "可直接输入或编辑完整视频路径")
         editable = self._project_selected and not self._busy
         for widget in (self.video_edit, self.choose_button, self.episode_spin, self.force_checkbox):
             widget.setEnabled(editable)
