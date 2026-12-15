@@ -560,3 +560,44 @@ def test_unknown_check_error_is_logged_and_shown(project, monkeypatch, qtbot, ca
     assert "未知错误" in failed.args[0]
     assert "检查内部错误" in failed.args[0]
     assert "检查内部错误" in caplog.text
+
+
+def test_submission_reservation_releases_after_exception(project, qtbot):
+    queue = Queue()
+    one = PipelineController(pool=queue)
+    two = PipelineController(pool=queue)
+    try:
+        with pytest.raises(OSError, match="登记失败"):
+            with one.reserve_submission() as reserved:
+                assert reserved
+                assert not two.start_project_run(project.project_file, 2, ["render"], False)
+                raise OSError("登记失败")
+        assert two.start_project_run(project.project_file, 2, ["render"], False)
+    finally:
+        two.stop()
+        while queue.workers:
+            queue.run()
+
+
+def test_pool_start_failure_releases_submission_lock(project, qtbot):
+    class BrokenPool:
+        def start(self, worker):
+            raise RuntimeError("无法启动线程")
+
+    controller = PipelineController(pool=BrokenPool())
+    queue = Queue()
+    other = PipelineController(pool=queue)
+    try:
+        with controller.reserve_submission() as reserved:
+            assert reserved
+            assert not controller.start_project_run(project.project_file, 2, ["render"], False)
+        assert not controller.running and not controller.workers_pending
+        assert other.start_project_run(project.project_file, 2, ["render"], False)
+    finally:
+        # Also finish the unscheduled worker if testing a broken implementation.
+        controller.stop()
+        for worker in list(controller._workers):
+            worker.run()
+        other.stop()
+        while queue.workers:
+            queue.run()

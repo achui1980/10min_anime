@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -51,6 +52,8 @@ class PipelineController(QObject):
         super().__init__(parent)
         self._pool = pool if pool is not None else default_pool()
         self._owner: str | None = None
+        self._reservation: str | None = None
+        self._cleanup_owner: str | None = None
         self._worker: PipelineWorker | None = None
         self._workers: set[PipelineWorker] = set()
         self.project_file: Path | None = None
@@ -65,13 +68,32 @@ class PipelineController(QObject):
     def workers_pending(self) -> bool:
         return bool(self._workers)
 
+    @contextmanager
+    def reserve_submission(self):
+        """Hold the execution lock across registration and transfer it into a run."""
+        owner = uuid4().hex
+        if (self.running or self.workers_pending or self._reservation is not None
+                or not _lock.try_acquire(owner)):
+            self.rejected.emit("已有任务正在运行或清理，请等待结束后重试。")
+            yield False
+            return
+        self._reservation = owner
+        try:
+            yield True
+        finally:
+            if self._reservation == owner:
+                self._reservation = None
+                _lock.release(owner)
+
     def start_project_run(
         self, project_file, episode, stages: list[str] | None, force
     ) -> bool:
-        owner = uuid4().hex
-        if not _lock.try_acquire(owner):
+        owner = self._reservation or uuid4().hex
+        if (self.running or self.workers_pending
+                or (self._reservation is None and not _lock.try_acquire(owner))):
             self.rejected.emit("已有任务正在运行，请等待结束")
             return False
+        self._reservation = None
         self._owner = owner
         self.project_file = None
         self.episode = None
@@ -128,6 +150,8 @@ class PipelineController(QObject):
             self._pool.start(worker)
             return True
         except Exception as error:
+            # A pool submission failure has no worker left to emit finished.
+            self._workers.discard(self._worker)
             self._release()
             self._show_failure(error)
             return False
@@ -138,11 +162,17 @@ class PipelineController(QObject):
 
     def _worker_finished(self, worker):
         self._workers.discard(worker)
+        if not self._workers and self._cleanup_owner is not None:
+            _lock.release(self._cleanup_owner)
+            self._cleanup_owner = None
         self.worker_finished.emit()
 
     def _release(self):
         if self._owner is not None:
-            _lock.release(self._owner)
+            if self._workers:
+                self._cleanup_owner = self._owner
+            else:
+                _lock.release(self._owner)
             self._owner = None
             self._worker = None
             self.running_changed.emit(False)

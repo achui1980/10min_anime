@@ -7,7 +7,6 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
-    QHBoxLayout,
     QLabel,
     QListWidgetItem,
     QMainWindow,
@@ -30,6 +29,7 @@ from tenmin.gui.project_store import ProjectRecord, ProjectStore
 from tenmin.gui.project_wizard import ProjectWizard
 from tenmin.gui.widgets.episode_list import EpisodeCard
 from tenmin.gui.widgets.log_panel import LogPanel
+from tenmin.gui.widgets.production_panel import ProductionPanel
 from tenmin.gui.widgets.project_list import ProjectList
 from tenmin.gui.widgets.run_panel import RunPanel
 from tenmin.importer import render_preview
@@ -59,7 +59,11 @@ class MainWindow(QMainWindow):
         self.project_list.trash_requested.connect(self._trash_project)
         self.detail_tabs = QTabWidget(self)
         self.episodes_page = QWidget(self)
-        episodes_layout = QHBoxLayout(self.episodes_page)
+        episodes_layout = QVBoxLayout(self.episodes_page)
+        self.production_panel = ProductionPanel(self.episodes_page)
+        self.production_panel.start_requested.connect(self._start_production)
+        self.production_panel.stop_requested.connect(self.controller.stop)
+        episodes_layout.addWidget(self.production_panel)
         self.episode_container = QWidget(self.episodes_page)
         self.episode_layout = QVBoxLayout(self.episode_container)
         self.add_episode_button = QPushButton("添加剧集", self.episode_container)
@@ -76,6 +80,11 @@ class MainWindow(QMainWindow):
         self.run_panel = RunPanel(parent=self.episodes_page)
         self.run_panel.start_requested.connect(self._start_run)
         self.run_panel.stop_requested.connect(self.controller.stop)
+        self.advanced_toggle = QPushButton("高级：分阶段运行", self.episodes_page)
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.toggled.connect(self.run_panel.setVisible)
+        self.run_panel.hide()
+        episodes_layout.addWidget(self.advanced_toggle)
         episodes_layout.addWidget(self.run_panel)
         self.detail_tabs.addTab(self.episodes_page, "剧集")
         self.settings_page = QWidget(self)
@@ -134,7 +143,7 @@ class MainWindow(QMainWindow):
         self.project_list.refresh()
 
     def _create_project(self) -> None:
-        if self.controller.running or self.import_thread is not None:
+        if self._submission_busy():
             return
         wizard = ProjectWizard(self.project_list.store, parent=self)
         if wizard.exec() != QDialog.DialogCode.Accepted or wizard.record is None:
@@ -147,7 +156,7 @@ class MainWindow(QMainWindow):
                 break
 
     def _add_episode(self) -> None:
-        if self._record is None or self.controller.running or self.import_thread is not None:
+        if self._record is None or self._submission_busy():
             return
         record = self._record
         generation = self._selection_generation
@@ -155,8 +164,7 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         if (
-            generation != self._selection_generation or self.controller.running
-            or self.import_thread is not None
+            generation != self._selection_generation or self._submission_busy()
         ):
             self.detail_error.setText("项目已切换或正在运行，请重新登记剧集。")
             return
@@ -170,10 +178,14 @@ class MainWindow(QMainWindow):
         self._refresh_cards()
 
     def _import_directory(self) -> None:
-        if self._record is None or self.controller.running or self.import_thread is not None:
+        if self._record is None or self._submission_busy():
             return
+        generation = self._selection_generation
         directory = QFileDialog.getExistingDirectory(self, "选择导入目录")
         if not directory:
+            return
+        if generation != self._selection_generation or self._submission_busy():
+            self.detail_error.setText("项目已切换或正在运行，请重新选择导入目录。")
             return
         self._import_service = EpisodeService(self._record.project_file)
         self._import_generation = self._selection_generation
@@ -208,6 +220,7 @@ class MainWindow(QMainWindow):
         if (
             self._record is None or self._record.project_file != service.project_file
             or self.controller.running or generation != self._selection_generation
+            or self.controller.workers_pending or self._close_after_worker_finished
         ):
             self.detail_error.setText("项目已切换或正在运行，导入预览已取消；请重新预览。")
             return
@@ -229,6 +242,7 @@ class MainWindow(QMainWindow):
             if (
                 self._record is None or self._record.project_file != service.project_file
                 or self.controller.running or generation != self._selection_generation
+                or self.controller.workers_pending or self._close_after_worker_finished
             ):
                 self.detail_error.setText("项目已切换或正在运行，导入已取消；请重新预览。")
                 return
@@ -265,11 +279,14 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def _worker_finished(self) -> None:
+        self._running_changed(self.controller.running)
         if self._close_after_worker_finished and not self.controller.workers_pending:
             self._close_after_worker_finished = False
             self.close()
 
     def _trash_project(self, record: ProjectRecord) -> None:
+        if self._submission_busy():
+            return
         answer = QMessageBox.question(
             self,
             "移至废纸篓",
@@ -278,6 +295,8 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self._submission_busy():
             return
         try:
             self.project_list.store.move_to_trash(record.project_file.parent, confirmed=True)
@@ -294,6 +313,7 @@ class MainWindow(QMainWindow):
 
     def _clear_project(self) -> None:
         self._selection_generation += 1
+        self.production_panel.clear()
         self._record = None
         for card in self.episode_cards:
             self.episode_layout.removeWidget(card)
@@ -372,11 +392,15 @@ class MainWindow(QMainWindow):
             index = self.run_panel.episode_combo.findData(current)
             if index >= 0:
                 self.run_panel.episode_combo.setCurrentIndex(index)
+            self._running_changed(self.controller.running)
         except (OSError, ValueError) as error:
             self.detail_error.setText(f"无法重新加载项目：{error}")
 
     def _running_changed(self, running: bool) -> None:
-        busy = running or self.import_thread is not None or self._close_after_worker_finished
+        busy = running or self._submission_busy()
+        self.production_panel.set_state(
+            project_selected=self._record is not None, busy=busy, running=running,
+        )
         self.run_panel.set_running(running)
         if busy and not running:
             self.run_panel.start_button.setEnabled(False)
@@ -396,14 +420,38 @@ class MainWindow(QMainWindow):
             self.config_form.setEnabled(not busy)
 
     def _start_run(self, episode, stages, force) -> None:
-        if (
-            self._record is None or self.import_thread is not None
-            or self._close_after_worker_finished
-        ):
+        if self._record is None or self._submission_busy():
             return
         if self.controller.start_project_run(self._record.project_file, episode, stages, force):
             self._set_state("运行中")
             self._log("开始运行")
+
+    def _submission_busy(self) -> bool:
+        return (
+            self.controller.running or self.controller.workers_pending
+            or self.import_thread is not None or self._close_after_worker_finished
+        )
+
+    def _start_production(self, episode: int, video: Path, force: bool) -> None:
+        if self._record is None:
+            self.detail_error.setText("请先选择项目。")
+            return
+        if self._submission_busy():
+            self.detail_error.setText("已有任务正在运行或清理，请等待结束后重试。")
+            return
+        with self.controller.reserve_submission() as reserved:
+            if not reserved:
+                return
+            try:
+                EpisodeService(self._record.project_file).register(
+                    episode=episode, video=video.resolve(),
+                )
+            except (OSError, ValueError) as error:
+                self.detail_error.setText(f"无法登记剧集：{error}。请检查文件和集号后重试。")
+                return
+            self.detail_error.clear()
+            self._refresh_cards()
+            self._start_run(episode, None, force)
 
     def _set_state(self, state: str, error: str = "") -> None:
         if self.controller.project_file is not None and self.controller.episode is not None:
