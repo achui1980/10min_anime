@@ -1,0 +1,457 @@
+"""Main window for the Tenmin desktop GUI."""
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tenmin.gui.artifacts import find_artifacts
+from tenmin.gui.config_form import CommonConfigForm
+from tenmin.gui.episode_dialog import EpisodeDialog
+from tenmin.gui.episode_service import EpisodeService
+from tenmin.gui.import_preview_worker import ImportPreviewWorker
+from tenmin.gui.pipeline_controller import PipelineController
+from tenmin.gui.project_store import ProjectRecord, ProjectStore
+from tenmin.gui.project_wizard import ProjectWizard
+from tenmin.gui.widgets.episode_list import EpisodeCard
+from tenmin.gui.widgets.log_panel import LogPanel
+from tenmin.gui.widgets.project_list import ProjectList
+from tenmin.gui.widgets.run_panel import RunPanel
+from tenmin.importer import render_preview
+
+
+class MainWindow(QMainWindow):
+    """Top-level Tenmin application window."""
+
+    artifact_open_requested = Signal(object)
+
+    def __init__(self, work_dir: Path = Path("work")) -> None:
+        super().__init__()
+        self.setWindowTitle("Tenmin")
+        self.controller = PipelineController(self)
+        self._record: ProjectRecord | None = None
+        self._states: dict[tuple[Path, int], tuple[str, str]] = {}
+        self.work_dir = Path(work_dir)
+        self.import_thread: ImportPreviewWorker | None = None
+        self._import_service: EpisodeService | None = None
+        self._close_after_worker_finished = False
+        self._selection_generation = 0
+        self._import_generation = 0
+        self.project_list = ProjectList(ProjectStore(self.work_dir), self)
+        self.discovery_errors = self.project_list.discovery_errors
+        self.project_list.project_selected.connect(self._select_project)
+        self.project_list.create_requested.connect(self._create_project)
+        self.project_list.trash_requested.connect(self._trash_project)
+        self.detail_tabs = QTabWidget(self)
+        self.episodes_page = QWidget(self)
+        episodes_layout = QHBoxLayout(self.episodes_page)
+        self.episode_container = QWidget(self.episodes_page)
+        self.episode_layout = QVBoxLayout(self.episode_container)
+        self.add_episode_button = QPushButton("添加剧集", self.episode_container)
+        self.import_directory_button = QPushButton("导入目录", self.episode_container)
+        self.add_episode_button.clicked.connect(self._add_episode)
+        self.import_directory_button.clicked.connect(self._import_directory)
+        self.episode_layout.addWidget(self.add_episode_button)
+        self.episode_layout.addWidget(self.import_directory_button)
+        self.episode_layout.addStretch()
+        scroll = QScrollArea(self.episodes_page)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.episode_container)
+        episodes_layout.addWidget(scroll, 1)
+        self.run_panel = RunPanel(parent=self.episodes_page)
+        self.run_panel.start_requested.connect(self._start_run)
+        self.run_panel.stop_requested.connect(self.controller.stop)
+        episodes_layout.addWidget(self.run_panel)
+        self.detail_tabs.addTab(self.episodes_page, "剧集")
+        self.settings_page = QWidget(self)
+        self.settings_layout = QVBoxLayout(self.settings_page)
+        self.settings_label = QLabel("请选择项目", self.settings_page)
+        self.settings_label.setWordWrap(True)
+        self.settings_layout.addWidget(self.settings_label)
+        self.config_form: CommonConfigForm | None = None
+        self.detail_tabs.addTab(self.settings_page, "项目设置")
+        self.log_page = QWidget(self)
+        self.log_layout = QVBoxLayout(self.log_page)
+        self.log_error = QLabel(self.log_page)
+        self.log_error.setWordWrap(True)
+        self.log_layout.addWidget(self.log_error)
+        self.log_panel: LogPanel | None = None
+        self.detail_tabs.addTab(self.log_page, "日志")
+        self.episode_cards: list[EpisodeCard] = []
+        self.detail_error = QLabel(self)
+        self.detail_error.setWordWrap(True)
+        detail = QWidget(self)
+        detail_layout = QVBoxLayout(detail)
+        detail_layout.addWidget(self.detail_error)
+        detail_layout.addWidget(self.detail_tabs)
+        splitter = QSplitter(self)
+        splitter.addWidget(self.project_list)
+        splitter.addWidget(detail)
+        splitter.setStretchFactor(1, 1)
+        self.setCentralWidget(splitter)
+        self.project_list.list_widget.currentItemChanged.connect(self._project_selection_changed)
+        self.artifact_open_requested.connect(self._open_artifact)
+        self.controller.running_changed.connect(self._running_changed)
+        self.controller.worker_finished.connect(self._worker_finished)
+        self.controller.stage_started.connect(self._stage_started)
+        self.controller.stage_skipped.connect(lambda stage: self._log(f"跳过阶段：{stage}"))
+        self.controller.stage_done.connect(lambda stage: self._log(f"完成阶段：{stage}"))
+        self.controller.substep.connect(
+            lambda stage, current, total, label: self._log(f"{stage} {current}/{total}：{label}")
+        )
+        self.controller.episode_started.connect(
+            lambda number, index, total: self._log(f"开始第 {number} 集 ({index}/{total})")
+        )
+        self.controller.episode_done.connect(
+            lambda number, index, total: self._log(f"完成第 {number} 集 ({index}/{total})")
+        )
+        self.controller.succeeded.connect(self._succeeded)
+        self.controller.failed.connect(self._failed)
+        self.controller.rejected.connect(self.detail_error.setText)
+        self.controller.stopped.connect(self._stopped)
+        self.project_list.refresh()
+        self._running_changed(False)
+
+    def refresh_projects(self, work_dir: Path) -> None:
+        """Refresh the project list and display invalid project configuration errors."""
+        self.work_dir = Path(work_dir)
+        self.project_list.store = ProjectStore(self.work_dir)
+        self.project_list.refresh()
+
+    def _create_project(self) -> None:
+        if self.controller.running or self.import_thread is not None:
+            return
+        wizard = ProjectWizard(self.project_list.store, parent=self)
+        if wizard.exec() != QDialog.DialogCode.Accepted or wizard.record is None:
+            return
+        self.project_list.refresh()
+        for row in range(self.project_list.count()):
+            item = self.project_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole).project_file == wizard.record.project_file:
+                self.project_list.list_widget.setCurrentItem(item)
+                break
+
+    def _add_episode(self) -> None:
+        if self._record is None or self.controller.running or self.import_thread is not None:
+            return
+        record = self._record
+        generation = self._selection_generation
+        dialog = EpisodeDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if (
+            generation != self._selection_generation or self.controller.running
+            or self.import_thread is not None
+        ):
+            self.detail_error.setText("项目已切换或正在运行，请重新登记剧集。")
+            return
+        try:
+            EpisodeService(record.project_file).register(
+                episode=dialog.episode_number, video=dialog.video_path, srt=dialog.srt_path,
+            )
+        except (OSError, ValueError) as error:
+            self.detail_error.setText(f"无法登记剧集：{error}。请检查文件和集号后重试。")
+            return
+        self._refresh_cards()
+
+    def _import_directory(self) -> None:
+        if self._record is None or self.controller.running or self.import_thread is not None:
+            return
+        directory = QFileDialog.getExistingDirectory(self, "选择导入目录")
+        if not directory:
+            return
+        self._import_service = EpisodeService(self._record.project_file)
+        self._import_generation = self._selection_generation
+        worker = ImportPreviewWorker(self._import_service, Path(directory), self)
+        self.import_thread = worker
+        worker.plan_ready.connect(self._preview_finished)
+        worker.failed.connect(self._preview_failed)
+        worker.finished.connect(self._preview_thread_finished)
+        self._running_changed(self.controller.running)
+        worker.start()
+
+    def _preview_finished(self, plan) -> None:
+        if self._import_service is not None:
+            self._import_preview_ready(self._import_service, plan, self._import_generation)
+
+    def _preview_failed(self, error: Exception) -> None:
+        self.detail_error.setText(f"无法预览导入：{error}。请检查目录和配置后重试。")
+
+    def _preview_thread_finished(self) -> None:
+        worker = self.import_thread
+        self.import_thread = None
+        self._import_service = None
+        if worker is not None:
+            worker.deleteLater()
+        self._running_changed(self.controller.running)
+
+    def _import_preview_ready(
+        self, service: EpisodeService, plan, generation: int | None = None,
+    ) -> None:
+        if generation is None:
+            generation = self._selection_generation
+        if (
+            self._record is None or self._record.project_file != service.project_file
+            or self.controller.running or generation != self._selection_generation
+        ):
+            self.detail_error.setText("项目已切换或正在运行，导入预览已取消；请重新预览。")
+            return
+        try:
+            cfg = service.load()
+            lines = render_preview(plan, op_length=cfg.credits.op_length)
+            lines.extend(f"警告：{warning}" for warning in plan.warnings)
+            text = "\n".join(lines)
+            if not plan.items:
+                QMessageBox.information(self, "导入预览", text)
+                return
+            answer = QMessageBox.question(
+                self, "确认导入", text + "\n\n确认导入？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            if (
+                self._record is None or self._record.project_file != service.project_file
+                or self.controller.running or generation != self._selection_generation
+            ):
+                self.detail_error.setText("项目已切换或正在运行，导入已取消；请重新预览。")
+                return
+            service.apply_import_plan(plan)
+        except Exception as error:
+            self.detail_error.setText(f"无法导入：{error}。请检查文件和配置后重试。")
+            return
+        self._refresh_cards()
+
+    def closeEvent(self, event) -> None:
+        if self.import_thread is not None:
+            self.detail_error.setText("导入预览仍在运行，请等待完成后关闭。")
+            event.ignore()
+            return
+        if self._close_after_worker_finished:
+            event.ignore()
+            return
+        if self.controller.running:
+            answer = QMessageBox.question(
+                self, "停止流水线",
+                "流水线仍在运行。关闭将请求取消并等待清理完成，是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self.controller.stop()
+        if self.controller.workers_pending:
+            self._close_after_worker_finished = True
+            self._running_changed(self.controller.running)
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def _worker_finished(self) -> None:
+        if self._close_after_worker_finished and not self.controller.workers_pending:
+            self._close_after_worker_finished = False
+            self.close()
+
+    def _trash_project(self, record: ProjectRecord) -> None:
+        answer = QMessageBox.question(
+            self,
+            "移至废纸篓",
+            f"确定将项目 {record.slug} 移至废纸篓吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.project_list.store.move_to_trash(record.project_file.parent, confirmed=True)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.detail_error.setText(f"无法移动项目到废纸篓：{error}。请检查权限后重试。")
+            return
+        self.project_list.refresh()
+
+    def _project_selection_changed(
+        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
+    ) -> None:
+        if current is None:
+            self._clear_project()
+
+    def _clear_project(self) -> None:
+        self._selection_generation += 1
+        self._record = None
+        for card in self.episode_cards:
+            self.episode_layout.removeWidget(card)
+            card.deleteLater()
+        self.episode_cards.clear()
+        self.run_panel.set_episodes([])
+        if self.config_form is not None:
+            self.settings_layout.removeWidget(self.config_form)
+            self.config_form.deleteLater()
+            self.config_form = None
+        self.settings_label.show()
+        self.settings_label.setText("请选择项目")
+        self.detail_error.clear()
+        self.log_error.clear()
+        if self.log_panel is not None:
+            self.log_layout.removeWidget(self.log_panel)
+            self.log_panel.deleteLater()
+            self.log_panel = None
+        self._running_changed(self.controller.running)
+
+    def _select_project(self, record: ProjectRecord) -> None:
+        self._clear_project()
+        try:
+            config = self.project_list.store.load(record)
+        except (OSError, ValueError) as error:
+            self.detail_error.setText(f"无法加载项目：{error}")
+            return
+        self._record = record
+        try:
+            self.config_form = CommonConfigForm(record.project_file, self.settings_page)
+        except (OSError, ValueError) as error:
+            self.detail_error.setText(f"无法加载项目设置：{error}")
+        else:
+            self.settings_label.hide()
+            self.settings_layout.addWidget(self.config_form)
+            self.config_form.saved.connect(self._refresh_cards)
+        self._populate_cards(config)
+        self.run_panel.set_episodes(episode.number for episode in config.episodes)
+        self._running_changed(self.controller.running)
+        try:
+            self.log_panel = LogPanel(config.root / "gui.log", parent=self.log_page)
+        except (OSError, UnicodeError) as error:
+            self.log_error.setText(f"无法读取日志：{error}")
+            self.detail_error.setText(self.log_error.text())
+        else:
+            self.log_panel.error_occurred.connect(self.log_error.setText)
+            self.log_panel.error_occurred.connect(self.detail_error.setText)
+            self.log_layout.addWidget(self.log_panel)
+
+    def _populate_cards(self, config) -> None:
+        for card in self.episode_cards:
+            self.episode_layout.removeWidget(card)
+            card.deleteLater()
+        self.episode_cards.clear()
+        for episode in config.episodes:
+            state, error = self._states.get(
+                (self._record.project_file, episode.number), ("尚无运行记录", "")
+            )
+            artifacts = find_artifacts(config, episode.number)
+            card = EpisodeCard(
+                episode.number, source_status="已登记" if episode.has_source else "未登记",
+                run_state=state, error_summary=error, **vars(artifacts),
+            )
+            card.artifact_open_requested.connect(self.artifact_open_requested.emit)
+            self.episode_layout.insertWidget(self.episode_layout.count() - 1, card)
+            self.episode_cards.append(card)
+
+    def _refresh_cards(self) -> None:
+        if self._record is None:
+            return
+        try:
+            config = self.project_list.store.load(self._record)
+            self._populate_cards(config)
+            current = self.run_panel.episode_combo.currentData()
+            self.run_panel.set_episodes(episode.number for episode in config.episodes)
+            index = self.run_panel.episode_combo.findData(current)
+            if index >= 0:
+                self.run_panel.episode_combo.setCurrentIndex(index)
+        except (OSError, ValueError) as error:
+            self.detail_error.setText(f"无法重新加载项目：{error}")
+
+    def _running_changed(self, running: bool) -> None:
+        busy = running or self.import_thread is not None or self._close_after_worker_finished
+        self.run_panel.set_running(running)
+        if busy and not running:
+            self.run_panel.start_button.setEnabled(False)
+        self.run_panel.episode_combo.setEnabled(not busy)
+        self.run_panel.force_checkbox.setEnabled(not busy)
+        for checkbox in self.run_panel.stage_checkboxes.values():
+            checkbox.setEnabled(not busy)
+        self.project_list.create_button.setEnabled(not busy)
+        self.project_list.trash_button.setEnabled(
+            not busy and self.project_list.list_widget.currentItem() is not None
+        )
+        self.add_episode_button.setVisible(self._record is not None)
+        self.import_directory_button.setVisible(self._record is not None)
+        self.add_episode_button.setEnabled(not busy and self._record is not None)
+        self.import_directory_button.setEnabled(not busy and self._record is not None)
+        if self.config_form is not None:
+            self.config_form.setEnabled(not busy)
+
+    def _start_run(self, episode, stages, force) -> None:
+        if (
+            self._record is None or self.import_thread is not None
+            or self._close_after_worker_finished
+        ):
+            return
+        if self.controller.start_project_run(self._record.project_file, episode, stages, force):
+            self._set_state("运行中")
+            self._log("开始运行")
+
+    def _set_state(self, state: str, error: str = "") -> None:
+        if self.controller.project_file is not None and self.controller.episode is not None:
+            self._states[(self.controller.project_file, self.controller.episode)] = (state, error)
+            self._refresh_cards()
+
+    def _stage_started(self, stage: str) -> None:
+        self._set_state(f"运行中：{stage}")
+        self._log(f"开始阶段：{stage}")
+
+    def _log(self, message: str) -> None:
+        if self.controller.project_file is None:
+            return
+        try:
+            if self._record and self._record.project_file == self.controller.project_file:
+                if self.log_panel is not None:
+                    self.log_panel.append(message)
+            else:
+                log_path = self.controller.project_file.parent / "gui.log"
+                with log_path.open("a", encoding="utf-8") as stream:
+                    stream.write(message + "\n")
+        except (OSError, UnicodeError) as error:
+            self.log_error.setText(f"无法写入日志：{error}")
+
+    def _succeeded(self, outcome) -> None:
+        if "check" in outcome.stages and outcome.episode not in outcome.check_results:
+            state = "完成（检查未成功）"
+        elif outcome.warnings:
+            state = "完成（有警告）"
+        else:
+            state = "成功"
+        self._set_state(state)
+        self._log(f"运行{state}")
+        for warning in outcome.warnings:
+            self._log(f"警告：{warning}")
+
+    def _failed(self, message: str) -> None:
+        self.detail_error.setText(message)
+        self._set_state("失败", message)
+        self._log(message)
+
+    def _stopped(self) -> None:
+        self._set_state("已停止")
+        self._log("运行已停止")
+
+    def _open_artifact(self, path: Path) -> None:
+        path = Path(path)
+        if not path.is_file() or not QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(path.resolve()))
+        ):
+            self.detail_error.setText(f"无法打开文件：{path}")

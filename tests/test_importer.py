@@ -801,6 +801,26 @@ async def test_apply_registers_items_and_writes_only_the_planned_ranges(
     assert (cfg.root / "srt" / "E02.srt").is_file()
 
 
+@pytest.mark.parametrize("suffix", ["mkv", "srt"])
+async def test_apply_preflights_later_missing_source_before_any_write(
+    tmp_path, golden_srt_path, fixed_duration, suffix
+):
+    cfg = _project(tmp_path)
+    season = _season(tmp_path, golden_srt_path, ["Show E01", "Show E02"])
+    plan = await build_import_plan(cfg, season, provider_factory=_no_llm)
+    assert [item.number for item in plan.items] == [1, 2]
+    original_yaml = cfg.config_path.read_bytes()
+    missing = season / f"Show E02.{suffix}"
+    missing.unlink()
+
+    with pytest.raises(FileNotFoundError) as error:
+        apply_import_plan(cfg, plan)
+
+    assert str(missing) in str(error.value)
+    assert cfg.config_path.read_bytes() == original_yaml
+    assert not list((cfg.root / "srt").glob("E*.srt"))
+
+
 @pytest.mark.parametrize("source_yaml", ["  video: video/new.mkv\n", "  srt: srt/E02.srt\n"])
 async def test_apply_rejects_sources_registered_after_preview_before_any_copy(
     tmp_path, golden_srt_path, fixed_duration, source_yaml

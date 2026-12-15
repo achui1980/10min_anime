@@ -1,0 +1,165 @@
+"""Single-flight GUI pipeline execution and resource lifetime."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
+
+from PySide6.QtCore import QObject, QThreadPool, Signal
+
+from tenmin.cli import PIPELINE_ERRORS
+from tenmin.config import Settings, load_project
+from tenmin.gui.pipeline_worker import PipelineTaskLock, PipelineWorker
+from tenmin.pipeline import STAGES, run_pipeline
+from tenmin.render.tts import build_tts_engine
+from tenmin.script.llm import build_provider
+
+_lock = PipelineTaskLock()
+_logger = logging.getLogger(__name__)
+
+
+def default_pool():
+    return QThreadPool.globalInstance()
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    project_file: Path
+    episode: int
+    warnings: list[str]
+    check_results: dict
+    stages: tuple[str, ...]
+
+
+class PipelineController(QObject):
+    running_changed = Signal(bool)
+    stage_started = Signal(str)
+    stage_skipped = Signal(str)
+    stage_done = Signal(str)
+    substep = Signal(str, int, int, str)
+    episode_started = Signal(int, int, int)
+    episode_done = Signal(int, int, int)
+    succeeded = Signal(object)
+    failed = Signal(object)
+    rejected = Signal(str)
+    stopped = Signal()
+    worker_finished = Signal()
+
+    def __init__(self, parent=None, *, pool=None):
+        super().__init__(parent)
+        self._pool = pool if pool is not None else default_pool()
+        self._owner: str | None = None
+        self._worker: PipelineWorker | None = None
+        self._workers: set[PipelineWorker] = set()
+        self.project_file: Path | None = None
+        self.episode: int | None = None
+        self.check_errors: list[Exception] = []
+
+    @property
+    def running(self) -> bool:
+        return self._owner is not None
+
+    @property
+    def workers_pending(self) -> bool:
+        return bool(self._workers)
+
+    def start_project_run(self, project_file, episode, stages, force) -> bool:
+        owner = uuid4().hex
+        if not _lock.try_acquire(owner):
+            self.rejected.emit("已有任务正在运行，请等待结束")
+            return False
+        self._owner = owner
+        self.project_file = None
+        self.episode = None
+        try:
+            cfg = load_project(Path(project_file))
+            selected = list(stages)
+            if not selected or any(stage not in STAGES for stage in selected):
+                raise ValueError("请选择有效的流水线阶段")
+            target = next((item for item in cfg.episodes if item.number == episode), None)
+            if target is None or not target.has_source:
+                raise ValueError("所选集不存在或尚未登记视频")
+            self.project_file = Path(project_file)
+            self.episode = episode
+            check_results: dict = {}
+            self.check_errors = []
+
+            async def execute(reporter):
+                provider = None
+                try:
+                    if "script" in selected or "translate" in selected:
+                        provider = build_provider(cfg.llm, Settings())
+                    tts = build_tts_engine(cfg.render) if "voice" in selected else None
+                    warnings = await run_pipeline(
+                        cfg, provider, only=selected, force=force, episode=episode,
+                        tts_engine=tts, reporter=reporter, check_results=check_results,
+                        check_errors=self.check_errors,
+                    )
+                    return RunOutcome(
+                        Path(project_file), episode, warnings, check_results, tuple(selected)
+                    )
+                finally:
+                    close = getattr(provider, "aclose", None)
+                    if close is not None:
+                        await close()
+
+            worker = PipelineWorker(execute)
+            self._worker = worker
+            self._workers.add(worker)
+            for name in (
+                "stage_started", "stage_skipped", "stage_done", "substep",
+                "episode_started", "episode_done",
+            ):
+                getattr(worker.signals, name).connect(getattr(self, name))
+            worker.signals.succeeded.connect(self._success)
+            worker.signals.failed.connect(self._failure)
+            worker.signals.stopped.connect(self._stopped)
+            worker.signals.finished.connect(lambda: self._worker_finished(worker))
+            self.running_changed.emit(True)
+            self._pool.start(worker)
+            return True
+        except Exception as error:
+            self._release()
+            self._show_failure(error)
+            return False
+
+    def stop(self):
+        if self._worker is not None:
+            self._worker.request_stop()
+
+    def _worker_finished(self, worker):
+        self._workers.discard(worker)
+        self.worker_finished.emit()
+
+    def _release(self):
+        if self._owner is not None:
+            _lock.release(self._owner)
+            self._owner = None
+            self._worker = None
+            self.running_changed.emit(False)
+
+    def _success(self, outcome):
+        self._release()
+        self.succeeded.emit(outcome)
+
+    def _failure(self, error):
+        self._release()
+        self._show_failure(error)
+
+    def _show_failure(self, error):
+        if not isinstance(error, PIPELINE_ERRORS) or any(
+            error is check_error for check_error in self.check_errors
+        ):
+            _logger.error(
+                "GUI 流水线发生未知错误", exc_info=(type(error), error, error.__traceback__)
+            )
+            prefix = "流水线发生未知错误"
+        else:
+            prefix = "流水线运行失败"
+        self.failed.emit(f"{prefix}：{str(error) or type(error).__name__}")
+
+    def _stopped(self):
+        self._release()
+        self.stopped.emit()

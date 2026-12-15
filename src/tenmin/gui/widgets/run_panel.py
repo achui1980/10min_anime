@@ -1,0 +1,68 @@
+"""Pipeline run controls; execution is owned by a future controller."""
+
+from collections.abc import Iterable
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tenmin.pipeline import STAGES
+
+
+class RunPanel(QWidget):
+    start_requested = Signal(object, object, bool)
+    stop_requested = Signal()
+
+    def __init__(self, stages: Iterable[str] = STAGES, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._running = False
+        layout = QVBoxLayout(self)
+        self.episode_combo = QComboBox(self)
+        layout.addWidget(QLabel("选择集数", self))
+        layout.addWidget(self.episode_combo)
+        self.stage_checkboxes = {}
+        for stage in stages:
+            checkbox = QCheckBox(stage, self)
+            checkbox.setChecked(True)
+            self.stage_checkboxes[stage] = checkbox
+            layout.addWidget(checkbox)
+        self.force_checkbox = QCheckBox("强制重跑", self)
+        layout.addWidget(self.force_checkbox)
+        controls = QHBoxLayout()
+        self.start_button = QPushButton("开始", self)
+        self.stop_button = QPushButton("停止", self)
+        controls.addWidget(self.start_button)
+        controls.addWidget(self.stop_button)
+        layout.addLayout(controls)
+        self.start_button.clicked.connect(self._request_start)
+        self.stop_button.clicked.connect(self.stop_requested.emit)
+        self.episode_combo.currentIndexChanged.connect(self._update_controls)
+        self._update_controls()
+
+    def set_episodes(self, episodes: Iterable[int]) -> None:
+        self.episode_combo.clear()
+        for episode in episodes:
+            self.episode_combo.addItem(f"第 {episode:02d} 集", episode)
+        self._update_controls()
+
+    def set_running(self, running: bool) -> None:
+        self._running = running
+        self._update_controls()
+
+    def _update_controls(self, *_args: object) -> None:
+        self.start_button.setEnabled(not self._running and self.episode_combo.count() > 0)
+        self.stop_button.setEnabled(self._running)
+
+    def _request_start(self) -> None:
+        self.start_requested.emit(
+            self.episode_combo.currentData(),
+            [stage for stage, checkbox in self.stage_checkboxes.items() if checkbox.isChecked()],
+            self.force_checkbox.isChecked(),
+        )

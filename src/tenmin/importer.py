@@ -839,6 +839,12 @@ def apply_import_plan(cfg: ProjectConfig, plan: ImportPlan) -> ProjectConfig:
         if existing is not None and existing.has_source:
             raise ValueError(f"第 {item.number} 集已登记来源，请重新预览导入计划")
     for item in plan.items:
+        video, srt = item.pair.video, item.pair.srt
+        if not video.is_file():
+            raise FileNotFoundError(f"找不到要导入的来源文件：{video}")
+        if srt is not None and not srt.is_file():
+            raise FileNotFoundError(f"找不到要导入的来源文件：{srt}")
+    for item in plan.items:
         op_range, ed_range = item.ranges.write if item.ranges.write is not None else (None, None)
         cfg = register_episode(
             cfg,

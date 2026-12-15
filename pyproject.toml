@@ -16,6 +16,7 @@ dependencies = [
     "rich>=13",
     "ruamel-yaml>=0.19.1",
     "numpy>=2.0",
+    "pyside6>=6.8",
 ]
 
 [project.optional-dependencies]
@@ -41,11 +42,13 @@ content-check = [
 
 [project.scripts]
 tenmin = "tenmin.cli:app"
+tenmin-gui = "tenmin.gui.app:main"
 
 [dependency-groups]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",
+    "pytest-qt>=4.4",
     "ruff>=0.5",
 ]
 

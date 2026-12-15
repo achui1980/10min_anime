@@ -38,6 +38,17 @@ uv sync --extra asr
 不装也能跑 `tenmin --help` 和全部非转写用法；真需要转写时会报一句「跑一次
 `uv sync --extra asr` 再试」而不是 traceback。只支持 mlx-whisper（Apple Silicon）。
 
+## 桌面 GUI
+
+在仓库根目录安装依赖并启动：
+
+```bash
+uv sync
+uv run tenmin-gui
+```
+
+GUI 会扫描当前仓库内的 `work/` 目录。首版通过 Python 命令启动，不构建 `.app` 或 `.dmg`。
+
 画面上烧着字幕的片源（ANi / Baha 这类 `[CHT]` WEB-DL）走画面 OCR，再装一个只有几 MB 的 extra
 （Apple Vision，只支持 macOS）：
 
