@@ -410,10 +410,13 @@ def test_close_cancels_then_waits_for_worker_finished(project, monkeypatch, qtbo
     window.show()
     assert window.controller.start_project_run(project.project_file, 2, ["render"], False)
     worker = queue.workers[0]
+    stop_requests = []
     try:
+        window.controller.stop_requested.connect(lambda: stop_requests.append(worker._stop_requested))
         window.close()
         assert window.isVisible()
         assert worker._stop_requested
+        assert stop_requests == [False]
         window.close()
         assert window.isVisible()
         assert len(prompts) == 1
@@ -428,6 +431,7 @@ def test_close_cancels_then_waits_for_worker_finished(project, monkeypatch, qtbo
     finally:
         if window.controller.running:
             window.controller.stop()
+        while queue.workers:
             queue.run()
 
 
@@ -585,6 +589,10 @@ def test_pool_start_failure_releases_submission_lock(project, qtbot):
             raise RuntimeError("无法启动线程")
 
     controller = PipelineController(pool=BrokenPool())
+    prepared = []
+    failed_contexts = []
+    controller.run_prepared.connect(prepared.append)
+    controller.failed.connect(lambda _error: failed_contexts.append(controller.run_context))
     queue = Queue()
     other = PipelineController(pool=queue)
     try:
@@ -592,6 +600,12 @@ def test_pool_start_failure_releases_submission_lock(project, qtbot):
             assert reserved
             assert not controller.start_project_run(project.project_file, 2, ["render"], False)
         assert not controller.running and not controller.workers_pending
+        assert len(prepared) == 1
+        assert prepared[0].project_file == project.project_file
+        assert prepared[0].show == "Show" and prepared[0].episode == 2
+        assert prepared[0].stages == ("render",)
+        assert failed_contexts == prepared
+        assert controller.run_context is prepared[0]
         assert other.start_project_run(project.project_file, 2, ["render"], False)
     finally:
         # Also finish the unscheduled worker if testing a broken implementation.
@@ -599,5 +613,166 @@ def test_pool_start_failure_releases_submission_lock(project, qtbot):
         for worker in list(controller._workers):
             worker.run()
         other.stop()
+        while queue.workers:
+            queue.run()
+
+
+@pytest.mark.parametrize(
+    "enabled,stages,expected",
+    [
+        (False, None, ("ingest", "translate", "signals", "script", "docgen",
+                       "voice", "timeline", "audio", "render")),
+        (True, None, ("ingest", "translate", "signals", "script", "docgen",
+                      "voice", "timeline", "audio", "render", "check")),
+        (False, ["check"], ("check",)),
+        (False, ["render", "voice"], ("voice", "render")),
+    ],
+)
+def test_context_prepared_before_running_submission_and_first_stage(
+    project, monkeypatch, qtbot, enabled, stages, expected
+):
+    import tenmin.gui.pipeline_controller as module
+
+    with project.project_file.open("a", encoding="utf-8") as stream:
+        stream.write(f"content_check:\n  enabled: {str(enabled).lower()}\n")
+    queue = Queue()
+    controller = PipelineController(pool=queue)
+    prepared = []
+    events = []
+    calls = []
+    controller.run_prepared.connect(
+        lambda context: (prepared.append((context, controller.running, len(queue.workers))),
+                         events.append("prepared"))
+    )
+    controller.running_changed.connect(lambda running: events.append(("running", running)))
+    controller.stage_started.connect(lambda stage: events.append(("stage", stage)))
+    monkeypatch.setattr(module, "build_provider", lambda *_: None)
+    monkeypatch.setattr(module, "build_tts_engine", lambda *_: None)
+
+    async def run(_cfg, _provider, **kwargs):
+        calls.append(kwargs)
+        kwargs["reporter"].stage_start(expected[0])
+        return []
+
+    monkeypatch.setattr(module, "run_pipeline", run)
+    try:
+        assert controller.run_context is None
+        assert controller.start_project_run(project.project_file, 2, stages, False)
+        context, running, queued = prepared[0]
+        assert context.project_file == project.project_file
+        assert context.show == "Show" and context.episode == 2
+        assert context.stages == expected
+        assert running is False and queued == 0
+        assert controller.run_context is context
+        queue.run()
+        assert events == ["prepared", ("running", True), ("stage", expected[0]), ("running", False)]
+        assert calls[0]["only"] == stages
+        assert controller.run_context is context
+    finally:
+        controller.stop()
+        while queue.workers:
+            queue.run()
+
+
+@pytest.mark.parametrize("episode,stages", [(9, ["render"]), (2, []), (2, ["invalid"])])
+def test_invalid_attempt_clears_previous_context_without_preparing_new_one(
+    project, monkeypatch, qtbot, episode, stages
+):
+    import tenmin.gui.pipeline_controller as module
+
+    queue = Queue()
+    controller = PipelineController(pool=queue)
+    prepared = []
+    controller.run_prepared.connect(prepared.append)
+
+    async def run(*_args, **_kwargs):
+        return []
+
+    monkeypatch.setattr(module, "run_pipeline", run)
+    try:
+        assert controller.start_project_run(project.project_file, 2, ["render"], False)
+        queue.run()
+        assert controller.run_context is prepared[0]
+        assert not controller.start_project_run(project.project_file, episode, stages, False)
+        assert len(prepared) == 1
+        assert controller.run_context is None
+        assert not controller.running and not controller.workers_pending
+    finally:
+        controller.stop()
+        while queue.workers:
+            queue.run()
+
+
+def test_lock_rejection_preserves_both_active_and_previous_context(project, qtbot):
+    queue = Queue()
+    one = PipelineController(pool=queue)
+    two = PipelineController(pool=queue)
+    one_prepared, two_prepared = [], []
+    one.run_prepared.connect(one_prepared.append)
+    two.run_prepared.connect(two_prepared.append)
+    try:
+        assert two.start_project_run(project.project_file, 3, ["render"], False)
+        two.stop()
+        queue.run()
+        previous = two.run_context
+        assert one.start_project_run(project.project_file, 2, ["render"], False)
+        active = one.run_context
+        assert not one.start_project_run(project.project_file, 3, ["voice"], False)
+        assert not two.start_project_run(project.project_file, 3, ["voice"], False)
+        assert one.run_context is active and two.run_context is previous
+        assert len(one_prepared) == len(two_prepared) == 1
+    finally:
+        one.stop()
+        two.stop()
+        while queue.workers:
+            queue.run()
+
+
+def test_provider_failure_has_prepared_context_without_guessed_stage(project, monkeypatch, qtbot):
+    import tenmin.gui.pipeline_controller as module
+
+    queue = Queue()
+    controller = PipelineController(pool=queue)
+    prepared, stages, failures = [], [], []
+    controller.run_prepared.connect(prepared.append)
+    controller.stage_started.connect(stages.append)
+    controller.failed.connect(lambda error: failures.append((controller.run_context, error)))
+
+    def fail_provider(*_args):
+        raise ValueError("缺少密钥")
+
+    monkeypatch.setattr(module, "build_provider", fail_provider)
+    try:
+        assert controller.start_project_run(project.project_file, 2, ["script"], False)
+        queue.run()
+        assert len(prepared) == 1
+        assert prepared[0].stages == ("script",)
+        assert failures[0][0] is prepared[0]
+        assert "缺少密钥" in failures[0][1]
+        assert stages == []
+        assert controller.run_context is prepared[0]
+    finally:
+        controller.stop()
+        while queue.workers:
+            queue.run()
+
+
+def test_stop_notification_only_with_active_worker_and_before_cancellation(project, qtbot):
+    queue = Queue()
+    controller = PipelineController(pool=queue)
+    requests = []
+    controller.stop_requested.connect(lambda: requests.append(queue.workers[0]._stop_requested))
+    try:
+        controller.stop()
+        assert requests == []
+        assert controller.start_project_run(project.project_file, 2, ["render"], False)
+        controller.stop()
+        assert requests == [False]
+        assert queue.workers[0]._stop_requested
+        queue.run()
+        controller.stop()
+        assert requests == [False]
+    finally:
+        controller.stop()
         while queue.workers:
             queue.run()

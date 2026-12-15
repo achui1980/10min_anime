@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, QThreadPool, Signal
 from tenmin.cli import PIPELINE_ERRORS
 from tenmin.config import Settings, load_project
 from tenmin.gui.pipeline_worker import PipelineTaskLock, PipelineWorker
+from tenmin.gui.run_state import RunContext
 from tenmin.pipeline import STAGES, resolve_stages, run_pipeline
 from tenmin.render.tts import build_tts_engine
 from tenmin.script.llm import build_provider
@@ -35,6 +36,8 @@ class RunOutcome:
 
 
 class PipelineController(QObject):
+    run_prepared = Signal(object)
+    stop_requested = Signal()
     running_changed = Signal(bool)
     stage_started = Signal(str)
     stage_skipped = Signal(str)
@@ -56,6 +59,7 @@ class PipelineController(QObject):
         self._cleanup_owner: str | None = None
         self._worker: PipelineWorker | None = None
         self._workers: set[PipelineWorker] = set()
+        self._run_context: RunContext | None = None
         self.project_file: Path | None = None
         self.episode: int | None = None
         self.check_errors: list[Exception] = []
@@ -63,6 +67,10 @@ class PipelineController(QObject):
     @property
     def running(self) -> bool:
         return self._owner is not None
+
+    @property
+    def run_context(self) -> RunContext | None:
+        return self._run_context
 
     @property
     def workers_pending(self) -> bool:
@@ -94,7 +102,7 @@ class PipelineController(QObject):
             self.rejected.emit("已有任务正在运行，请等待结束")
             return False
         self._reservation = None
-        self._owner = owner
+        self._run_context = None
         self.project_file = None
         self.episode = None
         try:
@@ -146,18 +154,24 @@ class PipelineController(QObject):
             worker.signals.failed.connect(self._failure)
             worker.signals.stopped.connect(self._stopped)
             worker.signals.finished.connect(lambda: self._worker_finished(worker))
+            self._run_context = RunContext(Path(project_file), cfg.show, episode, expected)
+            self.run_prepared.emit(self._run_context)
+            # The lock is already held, but publish running only after preparation.
+            self._owner = owner
             self.running_changed.emit(True)
             self._pool.start(worker)
             return True
         except Exception as error:
             # A pool submission failure has no worker left to emit finished.
             self._workers.discard(self._worker)
+            self._owner = owner
             self._release()
             self._show_failure(error)
             return False
 
     def stop(self):
         if self._worker is not None:
+            self.stop_requested.emit()
             self._worker.request_stop()
 
     def _worker_finished(self, worker):

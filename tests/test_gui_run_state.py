@@ -1,0 +1,181 @@
+from dataclasses import FrozenInstanceError, asdict
+from pathlib import Path
+
+import pytest
+
+from tenmin.gui.run_state import RunContext, RunState, StageState, STAGE_LABELS
+
+
+def test_out_of_order_events_do_not_invent_completion():
+    state = RunState()
+    state.begin(RunContext(Path("a/project.yaml"), "番剧 A", 10,
+                           ("ingest", "translate", "signals", "script")))
+    state.stage_done("signals")
+    state.stage_skipped("ingest")
+    state.stage_started("script")
+    state.substep("script", 0, 0, "等待模型返回")
+    state.stage_skipped("check")
+    assert state.stages["translate"].status == "pending"
+    assert state.stages["signals"].status == "completed"
+    assert state.stages["ingest"].status == "reused"
+    assert state.stages["script"].detail == "等待模型返回"
+    assert "check" not in state.stages
+
+
+def test_success_does_not_turn_unobserved_stages_green():
+    state = RunState()
+    state.begin(RunContext(Path("a/project.yaml"), "A", 10, ("voice", "render")))
+    state.stage_done("render")
+    state.finish(result="success")
+    assert state.phase == "success"
+    assert state.stages["voice"].status == "pending"
+
+
+def test_new_context_resets_error_substep_and_cleanup():
+    state = RunState()
+    context = RunContext(Path("a/project.yaml"), "A", 10, ("voice",))
+    state.begin(context)
+    state.stage_started("voice")
+    state.substep("voice", 3, 8, "上一段")
+    state.finish(result="failed", message="连接失败")
+    state.set_cleanup(True)
+    state.begin(RunContext(Path("b/project.yaml"), "B", 2, ("render",)))
+    assert state.context.show == "B"
+    assert state.message == ""
+    assert not state.cleanup_pending
+    assert list(state.stages) == ["render"]
+    assert state.stages["render"].status == "pending"
+    assert state.detail_stage is None
+    assert state.phase == "running"
+    assert state.stages["render"] == StageState()
+
+
+def test_initial_state_and_frozen_context():
+    state = RunState()
+    assert state.context is None and state.stages == {}
+    assert state.phase == "idle" and state.message == ""
+    assert not state.cleanup_pending and state.detail_stage is None
+    context = RunContext(Path("project.yaml"), "A", 2, ("voice",))
+    with pytest.raises(FrozenInstanceError):
+        context.episode = 3
+
+
+def test_stage_labels_match_workbench_vocabulary():
+    assert STAGE_LABELS == {
+        "ingest": "提取对白", "translate": "翻译对白", "signals": "分析素材",
+        "script": "编写解说", "docgen": "生成文档", "voice": "合成配音",
+        "timeline": "编排时间轴", "audio": "混合音频", "render": "渲染成片",
+        "check": "检查成片",
+    }
+
+
+def test_substeps_retain_counts_without_promoting_rows_and_track_latest_detail():
+    state = RunState()
+    state.begin(RunContext(Path("project.yaml"), "A", 2, ("voice", "render")))
+    state.substep("voice", 3, 8, "第三段完成")
+    assert state.stages["voice"] == StageState("pending", 3, 8, "第三段完成")
+    assert state.stages["render"] == StageState()
+    assert state.detail_stage == "voice"
+    state.substep("check", 1, 2, "隐藏")
+    state.substep("render", 0, 0, "")
+    assert state.detail_stage == "voice"
+    state.substep("render", 0, 4, "")
+    assert state.detail_stage == "render"
+    state.substep("voice", 0, 0, "等待")
+    assert state.detail_stage == "voice"
+
+
+@pytest.mark.parametrize("result,active_status", [("failed", "failed"), ("stopped", "stopped")])
+def test_failure_and_stop_only_change_active_rows(result, active_status):
+    state = RunState()
+    state.begin(RunContext(Path("project.yaml"), "A", 2,
+                           ("ingest", "translate", "script", "voice", "render")))
+    state.stage_done("ingest")
+    state.stage_skipped("translate")
+    state.stage_started("script")
+    state.stage_started("voice")
+    state.request_stop()
+    assert state.phase == "stopping"
+    assert state.stages["voice"].status == "running"
+    state.finish(result=result, message="摘要")
+    assert state.phase == result and state.message == "摘要"
+    assert [row.status for row in state.stages.values()] == [
+        "completed", "reused", active_status, active_status, "pending",
+    ]
+
+
+def test_failure_before_first_stage_does_not_guess_failed_row():
+    state = RunState()
+    state.begin(RunContext(Path("project.yaml"), "A", 2, ("script",)))
+    state.finish(result="failed", message="缺少密钥")
+    assert state.phase == "failed" and state.message == "缺少密钥"
+    assert state.stages["script"].status == "pending"
+
+
+@pytest.mark.parametrize(
+    "visible,warnings,check_succeeded,phase,check_status",
+    [
+        (True, (), True, "success", "completed"),
+        (True, ("警告",), True, "warnings", "completed"),
+        (True, (), False, "check_incomplete", "check_incomplete"),
+        (True, ("检查失败",), False, "check_incomplete", "check_incomplete"),
+        (False, (), False, "success", None),
+        (False, ("警告",), False, "warnings", None),
+    ],
+)
+def test_success_classification_uses_current_run_check_evidence(
+    visible, warnings, check_succeeded, phase, check_status
+):
+    state = RunState()
+    stages = ("render", "check") if visible else ("render",)
+    state.begin(RunContext(Path("project.yaml"), "A", 2, stages))
+    state.stage_done("check")
+    state.finish(result="success", warnings=warnings, check_succeeded=check_succeeded)
+    assert state.phase == phase
+    assert state.stages["render"].status == "pending"
+    if visible:
+        assert state.stages["check"].status == check_status
+    else:
+        assert "check" not in state.stages
+
+
+@pytest.mark.parametrize("phase", ["idle", "success", "warnings", "check_incomplete", "failed", "stopped"])
+def test_events_are_ignored_outside_active_run_but_cleanup_is_independent(phase):
+    state = RunState()
+    if phase != "idle":
+        state.begin(RunContext(Path("project.yaml"), "A", 2, ("voice", "check")))
+        state.stage_started("voice")
+        state.substep("voice", 1, 2, "保留")
+        state.finish(
+            result=phase if phase in ("failed", "stopped") else "success",
+            warnings=("警告",) if phase == "warnings" else (),
+            check_succeeded=phase != "check_incomplete",
+        )
+    before = asdict(state)
+    state.stage_started("voice")
+    state.stage_done("voice")
+    state.stage_skipped("voice")
+    state.substep("voice", 9, 9, "迟到")
+    state.request_stop()
+    state.finish(result="failed", message="迟到")
+    assert asdict(state) == before
+    state.set_cleanup(True)
+    assert state.cleanup_pending
+    state.set_cleanup(False)
+    assert not state.cleanup_pending
+
+
+def test_hidden_stage_events_and_stop_time_events_use_same_visibility_guard():
+    state = RunState()
+    state.begin(RunContext(Path("project.yaml"), "A", 2, ("voice", "render")))
+    state.request_stop()
+    state.stage_started("voice")
+    state.stage_done("render")
+    state.stage_started("check")
+    state.stage_done("check")
+    state.stage_skipped("check")
+    state.substep("check", 1, 1, "隐藏")
+    assert list(state.stages) == ["voice", "render"]
+    assert state.stages["voice"].status == "running"
+    assert state.stages["render"].status == "completed"
+    assert state.detail_stage is None
