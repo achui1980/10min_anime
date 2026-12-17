@@ -3,14 +3,15 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 from qfluentwidgets import TransparentPushButton
 
 from tenmin.gui.run_state import STAGE_LABELS, RunState
 from tenmin.gui.theme import enable_action_focus
 
 STATUS_TEXT = {
-    "pending": "等待中", "running": "进行中", "completed": "已完成",
+    "pending": "尚未开始", "running": "进行中", "completed": "已完成",
     "reused": "已复用", "failed": "失败", "stopped": "已停止",
     "check_incomplete": "检查未成功",
 }
@@ -45,10 +46,33 @@ class TaskStatusPanel(QWidget):
         self.summary_label.setProperty("textRole", "heading")
         layout.addWidget(self.identity_label)
         layout.addWidget(self.summary_label)
+        operation_title = QLabel("当前操作 · CURRENT OPERATION", self)
+        operation_title.setProperty("textRole", "secondary")
+        layout.addWidget(operation_title)
+        self.operation_label = self._label()
+        self.operation_label.setProperty("textRole", "heading")
+        self.operation_label.setAccessibleName("当前操作")
+        layout.addWidget(self.operation_label)
+        record_title = QLabel("实时执行记录 · 最近 200 条", self)
+        record_title.setProperty("textRole", "secondary")
+        layout.addWidget(record_title)
+        self.live_text = QPlainTextEdit(self)
+        self.live_text.setReadOnly(True)
+        self.live_text.setAccessibleName("本次任务实时执行记录")
+        self.live_text.setPlaceholderText("开始制作后在此记录执行事件。")
+        layout.addWidget(self.live_text)
+        self.stages_button = TransparentPushButton("展开阶段列表", self)
+        enable_action_focus(self.stages_button)
+        self.stages_button.setCheckable(True)
+        self.stages_button.toggled.connect(self._toggle_stages)
+        layout.addWidget(self.stages_button)
         self.stage_labels: dict[str, QLabel] = {}
-        self._stage_layout = QVBoxLayout()
+        self.stage_container = QWidget(self)
+        self._stage_layout = QVBoxLayout(self.stage_container)
+        self._stage_layout.setContentsMargins(0, 0, 0, 0)
         self._stage_layout.setSpacing(8)
-        layout.addLayout(self._stage_layout)
+        self.stage_container.hide()
+        layout.addWidget(self.stage_container)
         self.detail_label = self._label()
         self.detail_label.setProperty("textRole", "secondary")
         self.cleanup_label = self._label()
@@ -59,9 +83,12 @@ class TaskStatusPanel(QWidget):
         layout.addWidget(self.detail_label)
         layout.addWidget(self.cleanup_label)
         layout.addWidget(self.log_button)
-        layout.addStretch()
         self.log_button.clicked.connect(self._request_log)
         self.render(RunState())
+
+    def _toggle_stages(self, expanded: bool) -> None:
+        self.stage_container.setVisible(expanded)
+        self.stages_button.setText("收起阶段列表" if expanded else "展开阶段列表")
 
     def _label(self) -> QLabel:
         label = QLabel(self)
@@ -94,6 +121,14 @@ class TaskStatusPanel(QWidget):
             summary += f"\n{state.message}"
         self.summary_label.setText(summary)
         self._set_status(self.summary_label, state.phase)
+        self.operation_label.setText(state.current_operation)
+        history = "\n".join(state.history)
+        # Repaints/project navigation must not append events or disturb selection.
+        if self.live_text.toPlainText() != history:
+            self.live_text.setPlainText(history)
+            self.live_text.moveCursor(QTextCursor.MoveOperation.End)
+            scroll = self.live_text.verticalScrollBar()
+            scroll.setValue(scroll.maximum())
 
         stages = tuple(stage for stage in STAGE_LABELS if stage in state.stages)
         if tuple(self.stage_labels) != stages:

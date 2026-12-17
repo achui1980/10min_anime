@@ -53,7 +53,7 @@ def test_status_only_shows_run_scope(qtbot, tmp_path, stages, count):
     panel.render(state)
     assert len(panel.stage_labels) == count
     assert tuple(panel.stage_labels) == stages
-    assert all("等待中" in row.text() for row in panel.stage_labels.values())
+    assert all("尚未开始" in row.text() for row in panel.stage_labels.values())
     if "check" not in stages:
         state.stage_skipped("check")
         panel.render(state)
@@ -148,7 +148,7 @@ def test_terminal_summary_cleanup_and_stage_result(qtbot, tmp_path, result, kwar
     if result == "failed":
         assert "网络失败 <detail>" in panel.summary_label.text()
         assert "失败" in panel.stage_labels["render"].text()
-        assert "等待中" in panel.stage_labels["check"].text()
+        assert "尚未开始" in panel.stage_labels["check"].text()
     if expected == "检查未成功":
         assert "检查未成功" in panel.stage_labels["check"].text()
     if result == "stopped":
@@ -156,7 +156,7 @@ def test_terminal_summary_cleanup_and_stage_result(qtbot, tmp_path, result, kwar
         assert "已停止" in panel.stage_labels["render"].text()
     if result == "success" and expected != "检查未成功":
         assert "进行中" in panel.stage_labels["render"].text()
-        assert "等待中" in panel.stage_labels["check"].text()
+        assert "尚未开始" in panel.stage_labels["check"].text()
     state.set_cleanup(False)
     panel.render(state)
     assert panel.cleanup_label.isHidden()
@@ -196,7 +196,7 @@ def test_initialization_failure_does_not_invent_a_failed_stage(qtbot, tmp_path):
     state.finish(result="failed", message="初始化失败")
     panel.render(state)
     assert "初始化失败" in panel.summary_label.text()
-    assert "等待中" in panel.stage_labels["voice"].text()
+    assert "尚未开始" in panel.stage_labels["voice"].text()
 
 
 def test_latest_visible_detail_follows_events_not_stage_order(qtbot, tmp_path):
@@ -233,3 +233,78 @@ def test_status_theme_updates_only_local_state_and_reuses_rows(qtbot, tmp_path, 
     panel.render(state)
     assert row.property("status") == "completed"
     assert "已完成" in row.text()
+
+
+def test_inline_live_history_and_collapsed_stages_do_not_duplicate_on_render(qtbot, tmp_path):
+    panel = make_panel(qtbot)
+    state = RunState()
+    state.begin(RunContext(tmp_path / "project.yaml", "番剧", 2,
+                           ("ingest", "signals", "script")))
+    state.stage_done("ingest")
+    state.stage_done("signals")
+    state.substep("script", 0, 0,
+                  "character_graph subject=624085 stage=normalize attempt=2/2")
+    panel.render(state)
+    assert "正在整理人物图谱" in panel.operation_label.text()
+    assert "第 2/2 次尝试" in panel.operation_label.text()
+    assert "尚未开始" in panel.stage_labels["script"].text()
+    assert panel.stage_container.isHidden()
+    assert not panel.stages_button.isChecked()
+    assert panel.live_text.isReadOnly()
+    assert panel.live_text.toPlainText().splitlines() == state.history
+    panel.live_text.selectAll()
+    selected = panel.live_text.textCursor().selectedText()
+    panel.render(state)
+    panel.render(state)
+    assert panel.live_text.textCursor().selectedText() == selected
+    assert len(state.history) == 4
+    panel.stages_button.click()
+    assert not panel.stage_container.isHidden()
+    state.stage_started("script")
+    panel.render(state)
+    assert panel.detail_label.text() == ""
+    assert panel.operation_label.text() == "正在编写解说"
+    assert panel.live_text.toPlainText().splitlines()[-1] == "开始阶段：编写解说"
+    assert panel.live_text.textCursor().atEnd()
+
+
+def test_inline_history_retains_terminal_error_and_resets_on_begin(qtbot, tmp_path):
+    panel = make_panel(qtbot)
+    state = RunState()
+    context = RunContext(tmp_path / "project.yaml", "番剧", 2, ("script",))
+    state.begin(context)
+    state.substep("script", 0, 0, "等待模型")
+    state.finish(result="failed", message="网络错误 <detail>")
+    panel.render(state)
+    before = panel.live_text.toPlainText()
+    state.set_cleanup(True)
+    panel.render(state)
+    assert panel.live_text.toPlainText() == before
+    assert "等待模型" in before and "网络错误 <detail>" in before
+    assert "网络错误 <detail>" in panel.operation_label.text()
+    state.begin(context)
+    panel.render(state)
+    assert panel.live_text.toPlainText() == "开始制作"
+    assert panel.operation_label.text() == "等待执行事件"
+
+
+def test_inline_history_is_bounded_and_scrolls_to_latest_factual_count(qtbot, tmp_path):
+    panel = make_panel(qtbot)
+    panel.resize(400, 500)
+    panel.show()
+    state = RunState()
+    state.begin(RunContext(tmp_path / "project.yaml", "番剧", 2, ("voice",)))
+    for current in range(1, 206):
+        state.substep("voice", current, 205, f"配音段 {current}")
+        panel.render(state)
+    qtbot.wait(10)
+    lines = panel.live_text.toPlainText().splitlines()
+    assert len(lines) == 200
+    assert lines[0] == "已完成 6/205 · 配音段 6"
+    assert lines[-1] == "已完成 205/205 · 配音段 205"
+    assert panel.operation_label.text() == lines[-1]
+    assert panel.detail_label.text() == lines[-1]
+    assert "尚未开始" in panel.stage_labels["voice"].text()
+    scroll = panel.live_text.verticalScrollBar()
+    assert scroll.maximum() > 0
+    assert scroll.value() == scroll.maximum()

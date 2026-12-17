@@ -257,6 +257,52 @@ def test_completed_run_survives_unaccepted_validation_error(production):
 
 
 @drain_workers_after
+def test_live_graph_events_survive_project_switch_rejection_and_terminal(production):
+    window, record, video, queue, _ = production
+    window.production_panel.start_requested.emit(10, video, False)
+    signals = queue.workers[0].signals
+    signals.stage_done.emit("ingest")
+    signals.stage_done.emit("signals")
+    raw = "character_graph subject=624085 stage=normalize attempt=2/2"
+    signals.substep.emit("script", 0, 0, raw)
+    context = window.task_state.context
+    history = list(window.task_state.history)
+    assert window.task_state.stages["script"].status == "pending"
+    assert "正在整理人物图谱" in window.task_status.operation_label.text()
+    assert "第 2/2 次尝试" in window.task_status.operation_label.text()
+    assert window.task_status.live_text.toPlainText().splitlines() == history
+    other = ProjectStore(window.work_dir).create(slug="other", show="Other")
+    window._select_project(other)
+    window._render_task_status()
+    assert window.task_state.context is context
+    assert window.task_state.history == history
+    assert "Show" in window.task_status.identity_label.text()
+    assert not window.controller.start_project_run(other.project_file, 999, None, False)
+    assert window.task_state.context is context
+    assert window.task_state.history == history
+    signals.substep.emit("script", 0, 0, "")
+    signals.substep.emit("check", 1, 1, "隐藏检查")
+    assert window.task_state.history == history
+    signals.stage_started.emit("script")
+    assert window.task_status.detail_label.text() == ""
+    assert window.task_status.operation_label.text() == "正在编写解说"
+    signals.failed.emit(ValueError("网络错误 <detail>"))
+    terminal = window.task_status.live_text.toPlainText()
+    assert "网络错误 <detail>" in terminal
+    assert "正在整理人物图谱" in terminal
+    queue.run()
+    window._clear_project()
+    assert window.task_status.live_text.toPlainText() == terminal
+    disk = (record.project_file.parent / "gui.log").read_text()
+    assert disk.count(raw) == 1
+    assert "script 0/0：" + raw in disk
+    window._select_project(record)
+    window.production_panel.start_requested.emit(11, video, False)
+    assert window.task_state.context is not context
+    assert window.task_status.live_text.toPlainText() == "开始制作"
+
+
+@drain_workers_after
 def test_relative_work_directory_keeps_displayed_log_identity(production, qtbot, monkeypatch):
     original, record, video, queue, _ = production
     monkeypatch.chdir(original.work_dir.parent)

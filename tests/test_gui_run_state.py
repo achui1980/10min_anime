@@ -206,3 +206,107 @@ def test_hidden_stage_events_and_stop_time_events_use_same_visibility_guard():
     assert state.stages["voice"].status == "running"
     assert state.stages["render"].status == "completed"
     assert state.detail_stage is None
+
+
+def test_screenshot_flow_projects_graph_before_script_start_and_keeps_order():
+    state = RunState()
+    state.begin(RunContext(Path("a/project.yaml"), "A", 2, ("ingest", "signals", "script")))
+    state.stage_done("ingest")
+    state.stage_done("signals")
+    state.substep("script", 0, 0,
+                  "character_graph subject=624085 stage=normalize attempt=2/2")
+    assert state.current_operation == "正在整理人物图谱 · 条目 624085 · 第 2/2 次尝试"
+    assert state.stages["script"].status == "pending"
+    assert state.history == [
+        "开始制作", "完成阶段：提取对白", "完成阶段：分析素材",
+        "正在整理人物图谱 · 条目 624085 · 第 2/2 次尝试",
+    ]
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("character_graph subject=624085 stage=list character=None attempt=1/2",
+     "正在获取人物列表 · 条目 624085 · 第 1/2 次尝试"),
+    ("character_graph subject=624085 stage=detail character=42 attempt=2/2",
+     "正在获取人物资料 · 条目 624085 · 人物 42 · 第 2/2 次尝试"),
+    ("character_graph subject=624085 stage=relations character=42 attempt=1/2",
+     "正在获取人物关系 · 条目 624085 · 人物 42 · 第 1/2 次尝试"),
+    ("character_graph subject=624085 stage=normalize attempt=2/2 code=model_schema",
+     "正在整理人物图谱 · 条目 624085 · 第 2/2 次尝试 · code=model_schema"),
+    ("character_graph subject=624085 stage=future attempt=1/2",
+     "character_graph subject=624085 stage=future attempt=1/2"),
+    ("character_graph subject=624085 stage=normalize attempt=2/2 code=model_failure "
+     "本次未使用人物图谱，已回退原流程",
+     "正在整理人物图谱 · 条目 624085 · 第 2/2 次尝试 · code=model_failure "
+     "本次未使用人物图谱，已回退原流程"),
+    ("character_graph subject=624085 stage=sources attempt=0/2 code=factory",
+     "正在获取人物图谱来源 · 条目 624085 · 第 0/2 次尝试 · code=factory"),
+    ("character_graph subject=624085 stage=normalize attempt=bad",
+     "character_graph subject=624085 stage=normalize attempt=bad"),
+    ("character_graph subject=624085 stage=normalize attempt=1/2 unexpected=field",
+     "character_graph subject=624085 stage=normalize attempt=1/2 unexpected=field"),
+    ("unknown <message>", "unknown <message>"),
+])
+def test_current_operation_uses_only_known_graph_events(message, expected):
+    state = RunState()
+    state.begin(RunContext(Path("project.yaml"), "A", 2, ("script",)))
+    state.substep("script", 0, 0, message)
+    assert state.current_operation == expected
+    assert state.history[-1] == expected
+    assert state.stages["script"].detail == message
+
+
+def test_empty_count_substep_keeps_text_but_stage_start_clears_stale_detail():
+    state = RunState()
+    state.begin(RunContext(Path("project.yaml"), "A", 2, ("script", "voice")))
+    state.substep("script", 0, 0, "等待模型")
+    state.substep("script", 1, 3, "")
+    assert state.current_operation == "已完成 1/3 · 等待模型"
+    assert state.stages["script"].detail == "等待模型"
+    state.stage_started("voice")
+    assert state.current_operation == "正在合成配音"
+    assert state.detail_stage is None
+    state.stage_started("script")
+    assert state.stages["script"].detail == ""
+
+
+def test_history_bounded_ignored_events_terminal_and_reset():
+    state = RunState()
+    context = RunContext(Path("project.yaml"), "A", 2, ("script",))
+    state.begin(context)
+    for i in range(205):
+        state.substep("script", 0, 0, f"事件 {i}")
+    assert len(state.history) == 200
+    assert state.history[0] == "事件 5"
+    before = list(state.history)
+    state.substep("script", 0, 0, "")
+    state.substep("check", 1, 1, "隐藏")
+    state.stage_done("check")
+    state.set_cleanup(True)
+    assert state.history == before
+    state.request_stop()
+    state.finish(result="failed", message="网络错误 <detail>\n连接关闭")
+    assert state.history[-2:] == ["正在停止", "制作失败 · 网络错误 <detail>\n连接关闭"]
+    assert "网络错误" in state.current_operation
+    before = list(state.history)
+    state.substep("script", 0, 0, "迟到")
+    state.finish(result="stopped")
+    assert state.history == before
+    state.begin(context)
+    assert state.history == ["开始制作"]
+    assert state.current_operation == "等待执行事件"
+
+
+@pytest.mark.parametrize("result,kwargs,expected", [
+    ("stopped", {}, "已停止"),
+    ("success", {}, "制作成功"),
+    ("success", {"warnings": ("警告详情",)}, "已完成（有警告）"),
+    ("success", {"check_succeeded": False}, "检查未成功"),
+])
+def test_terminal_history_retains_result_and_warnings(result, kwargs, expected):
+    state = RunState()
+    state.begin(RunContext(Path("project.yaml"), "A", 2, ("render", "check")))
+    state.finish(result=result, **kwargs)
+    assert state.current_operation == expected
+    assert expected in state.history
+    if "warnings" in kwargs:
+        assert state.history[-1] == "警告：警告详情"
