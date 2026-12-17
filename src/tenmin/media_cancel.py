@@ -14,6 +14,21 @@ _scope: ContextVar[MediaCancellation | None] = ContextVar("media_cancellation", 
 TERMINATE_GRACE_SECONDS = 0.5
 
 
+class _MediaTask(asyncio.Task):
+    """Keep cancellation propagation from reinjecting into owned cleanup."""
+
+    def __init__(self, coroutine: Any, scope: MediaCancellation, **kwargs: Any) -> None:
+        self._media_scope = scope
+        super().__init__(coroutine, **kwargs)
+
+    def cancel(self, msg: Any = None) -> bool:
+        # Task.cancel propagates to its awaited future/task. Guard at the
+        # recipient, including nested tasks/gather, not just at the GUI root.
+        if self in self._media_scope._delivered:
+            return False
+        return super().cancel(msg)
+
+
 class MediaCancellation:
     """Stop notification never waits on spawn, media I/O, or child cleanup."""
 
@@ -43,6 +58,11 @@ class MediaCancellation:
         """On its loop only: don't deliver a second cancellation during cleanup."""
         if task not in self._delivered:
             task.cancel()
+
+    def task_factory(
+        self, loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any
+    ) -> asyncio.Task:
+        return _MediaTask(coroutine, self, loop=loop, **kwargs)
 
     def _supervise(self) -> None:
         handled: set[subprocess.Popen] = set()

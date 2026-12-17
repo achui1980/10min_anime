@@ -94,6 +94,9 @@ class PipelineWorker(QRunnable):
                 self._loop.call_soon_threadsafe(self._media.cancel_task, self._task)
 
     async def _execute(self) -> Any:
+        # This loop belongs solely to this GUI worker. Protect every descendant
+        # Task at cancellation's recipient, including during asyncio.run shutdown.
+        asyncio.get_running_loop().set_task_factory(self._media.task_factory)
         with self._guard:
             if self._stop_requested:
                 raise asyncio.CancelledError

@@ -146,3 +146,124 @@ wait semantics.
   real-material OCR or visible native-OS acceptance is made.
 - Broader Fluent native activated-OS acceptance remains OPEN and is not closed by
   this bugfix or by the offscreen suite.
+
+## Follow-up: review I1 and M1 (base `03da699`)
+
+Read `.superpowers/gui-media-stop-review.md` in full. Its I1 reproduction is
+confirmed: the earlier identity-only guard does **not** protect an awaited child.
+The earlier report's single-delivery claim was limited to the direct root test
+and must not be interpreted as covering nested `run_script` reviewer cleanup.
+
+### I1 — cancellation at the recipient task
+
+The queued root `Task.cancel()` propagates to whatever child/future the root is
+awaiting. A synchronous checkpoint recorded the child in `_delivered`, but the
+root was not in that set; root cancellation therefore interrupted the child's
+already-running asynchronous `finally` a second time.
+
+The fix installs a small `asyncio.Task` subclass through the documented task
+factory on the GUI worker's **fresh, private asyncio loop**. Its `cancel()` refuses
+reinjection only when that recipient has already received this scope's checkpoint
+cancellation. The root still receives normal cancellation; if its child refuses
+the duplicate request, the root waits for child cleanup and then unwinds. The guard
+therefore also works through nested awaits and `gather`, rather than relying on a
+root/child identity match or suppressing cancellation for the entire scope.
+Tasks without checkpoint delivery retain normal `Task.cancel()` semantics.
+All task-constructor kwargs are forwarded. No private asyncio waiter traversal,
+global task discovery, shielding of unfinished work, or protected pipeline/config
+file changes are involved. The factory remains active through `asyncio.run`'s
+shutdown so already-delivered background cleanup is not interrupted then either.
+
+New evidence:
+
+- Two-level nested tasks using real blocking media, via direct await and gather,
+  keep their gated async cleanup alive after Stop. The child is reaped, but neither
+  stopped nor finished is emitted until the cleanup gate is released.
+- A real `PipelineController` executes unchanged `pipeline.run_pipeline` and its
+  actual awaited `run_script` task. Real input JSON is loaded; only provider
+  construction and the external generator are replaced. Generation completes a
+  short real-media child and then pauses synchronously. After Stop/release,
+  unchanged `write_usage` reaches the atomic checkpoint in `run_script`'s finally;
+  its nested owned-reviewer `aclose` is gated and completes. The controller remains
+  running/pending and rejects a second submission until worker finished. Main
+  provider close completes afterward; only stopped/worker_finished are emitted.
+  At the stopped signal itself both closes are complete but a second controller
+  still cannot reserve the lock; reservation succeeds only after worker_finished.
+  Previous script/usage bytes survive and no usage `.part` remains. The real shared
+  lock can be reserved after finished.
+- Ordinary async-only nested awaits, gather, and TaskGroup still cancel and finish
+  their async finally. A separate regression gives a background media task delivered
+  cancellation while the root awaits an async sibling: that sibling **still** gets
+  cancelled immediately. Background cleanup completes before worker finished. This
+  rules out the unsafe alternative of skipping root cancellation whenever any task
+  in the scope has received a checkpoint.
+- Existing pre-stop/no-launch, atomic publication, unrelated-worker isolation,
+  executor media, stubborn-child, and repeated-Stop regressions continue to pass.
+
+### M1 — failure-safe exact-resource teardown
+
+The test-only `OwnedMediaWork` fixture installs teardown before **every** worker
+startup and initial PID/callback wait. It records finished events before submission,
+registers controller stop/finished ownership before start, retains real `Popen`
+handles for explicitly registered fixture executables independently of successful
+PID-file assertions, and registers every release gate before use.
+
+Its context manager's finally releases gates, requests Stop on only its retained
+unfinished workers/controllers, and terminates/kills/reaps only exact fixture child
+handles. It refreshes its own handle registry to catch an already-entered launch,
+processes Qt events for those workers' completion, and uses a five-second teardown
+deadline. No global pool wait, process discovery, user-process signalling, or broad
+process cleanup occurs. A regression deliberately raises a simulated startup
+assertion while a real raw-frame callback is gated, then verifies the finally
+released the gate, reaped the exact child, and waited for cleanup and finished.
+
+### RED / GREEN and checks
+
+Before production changes, both nested-task cases and the actual reviewer-close
+case failed for the expected I1 reason. Teardown's deliberate-failure case passed:
+
+```text
+QT_QPA_PLATFORM=offscreen uv run pytest tests/test_gui_media_stop.py -q -k 'nested_media_task or actual_pipeline_reviewer or failure_safe_teardown'
+1 passed, 3 failed in 5.09s
+test_nested_media_task_cleanup_is_not_cancelled_again[task]
+  assert not ['stopped', 'finished']
+test_nested_media_task_cleanup_is_not_cancelled_again[gather]
+  assert not ['stopped', 'finished']
+test_actual_pipeline_reviewer_close_finishes_before_controller_unlock
+  assert not ['stopped', 'worker_finished']
+```
+
+GREEN after recipient-task cancellation protection:
+
+```text
+QT_QPA_PLATFORM=offscreen uv run pytest tests/test_gui_media_stop.py tests/test_gui_pipeline_worker.py -q
+36 passed in 20.05s
+```
+
+Final covering suites, including the additional ordinary-async/sibling controls
+and protected-file tests (read/executed, not edited):
+
+```text
+QT_QPA_PLATFORM=offscreen uv run pytest tests/test_gui_media_stop.py tests/test_gui_pipeline_worker.py tests/test_gui_pipeline_controller.py tests/test_render_ffmpeg.py tests/test_atomic.py tests/test_ocr.py tests/test_pipeline.py -q
+540 passed, 1 skipped in 28.76s
+QT_QPA_PLATFORM=offscreen uv run pytest tests/ -q
+4692 passed, 62 skipped in 74.83s
+```
+
+Ruff lint on changed Python files and `git diff --check` pass. New/modified
+`media_cancel.py` and the regression test file pass Ruff formatting; the existing
+whole-file formatting limitation for `pipeline_worker.py` remains unchanged.
+Context7 Python 3.14 docs were consulted for the new Task/task-factory APIs before
+implementation. No API/model calls or existing live tasks were used in testing.
+
+### Follow-up limits
+
+The approved direct-media ownership, native callback/commit-boundary limits, and
+broader Fluent native activated-OS acceptance **OPEN** status remain unchanged.
+The descendant guard covers tasks created through the worker loop's standard
+factory (`create_task`, `ensure_future`, gather, TaskGroup), not third-party code
+that deliberately bypasses/replaces that factory or manually creates other loops.
+Cancellation remains cooperative during async cleanup: this fix waits for cleanup
+to complete rather than timing it out and falsely reporting stopped. The test
+teardown's bound applies to controlled local fixtures, not uninterruptible kernel
+operations or arbitrary external native cleanup.
