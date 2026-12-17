@@ -170,7 +170,8 @@ def test_switch_keeps_task_identity_and_logs_each_event_once(production):
     window.task_status.log_button.click()
     assert window._record == other
     assert window.log_panel.log_path == record.project_file.parent / "gui.log"
-    assert window.detail_tabs.currentWidget() is window.log_page
+    assert window.navigation.current_key() == "logs"
+    assert window.navigation.stack.currentWidget() is window.log_page
     assert "Show" in window.log_identity.text() and "Other" not in window.log_identity.text()
     queue.run()
     text = (record.project_file.parent / "gui.log").read_text()
@@ -178,8 +179,8 @@ def test_switch_keeps_task_identity_and_logs_each_event_once(production):
     assert text.count("开始阶段：render") == 1
     assert window.log_panel.recent_text.toPlainText().count("开始阶段：render") == 1
     assert not (other.project_file.parent / "gui.log").exists()
-    window.detail_tabs.setCurrentWidget(window.episodes_page)
-    window.detail_tabs.setCurrentWidget(window.log_page)
+    window.navigation.set_current("production")
+    window.navigation.set_current("logs")
     assert window.log_panel.log_path == other.project_file.parent / "gui.log"
     assert "Other" in window.log_identity.text()
     context = window.task_state.context
@@ -276,6 +277,8 @@ def test_relative_work_directory_keeps_displayed_log_identity(production, qtbot,
 
 @drain_workers_after
 def test_compact_episode_actions_target_real_files_not_current_run_success(production):
+    from qfluentwidgets import PushButton, TransparentPushButton
+
     window, record, video, _, _ = production
     EpisodeService(record.project_file).register(episode=10, video=video)
     paths = Paths(record.project_file.parent)
@@ -290,7 +293,9 @@ def test_compact_episode_actions_target_real_files_not_current_run_success(produ
     window.artifact_open_requested.connect(opened.append)
     card = window.episode_cards[0]
     for kind in ("mp4", "subtitle", "narration", "script", "report"):
-        getattr(card, f"{kind}_button").click()
+        button = getattr(card, f"{kind}_button")
+        assert type(button) is (PushButton if kind == "mp4" else TransparentPushButton)
+        button.click()
     assert opened == targets
     assert "尚无运行记录" in card.state_label.text()
     assert window.task_state.context is None

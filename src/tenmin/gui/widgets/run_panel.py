@@ -4,16 +4,15 @@ from collections.abc import Iterable
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import CheckBox, ComboBox, PrimaryPushButton, TransparentPushButton
 
 from tenmin.gui.run_state import STAGE_LABELS
+from tenmin.gui.theme import enable_action_focus
 from tenmin.pipeline import STAGES
 
 
@@ -35,22 +34,26 @@ class RunPanel(QWidget):
         explanation.setWordWrap(True)
         explanation.setProperty("textRole", "secondary")
         layout.addWidget(explanation)
-        self.episode_combo = QComboBox(self)
+        self.episode_combo = ComboBox(self)
         self.episode_combo.setAccessibleName("高级运行集数")
         layout.addWidget(QLabel("选择集数", self))
         layout.addWidget(self.episode_combo)
         self.stage_checkboxes = {}
         for stage in stages:
-            checkbox = QCheckBox(STAGE_LABELS.get(stage, stage), self)
+            checkbox = CheckBox(STAGE_LABELS.get(stage, stage), self)
             checkbox.setToolTip(f"阶段标识：{stage}")
             checkbox.setChecked(True)
             self.stage_checkboxes[stage] = checkbox
             layout.addWidget(checkbox)
-        self.force_checkbox = QCheckBox("强制重跑", self)
+        self.force_checkbox = CheckBox("强制重跑", self)
         layout.addWidget(self.force_checkbox)
         controls = QHBoxLayout()
-        self.start_button = QPushButton("运行所选步骤", self)
-        self.stop_button = QPushButton("停止", self)
+        self.start_button = PrimaryPushButton("运行所选步骤", self)
+        self.stop_button = TransparentPushButton("停止", self)
+        enable_action_focus(
+            self.start_button, self.stop_button, self.episode_combo, self.force_checkbox,
+            *self.stage_checkboxes.values(),
+        )
         controls.addWidget(self.start_button)
         controls.addWidget(self.stop_button)
         layout.addLayout(controls)
@@ -62,7 +65,7 @@ class RunPanel(QWidget):
     def set_episodes(self, episodes: Iterable[int]) -> None:
         self.episode_combo.clear()
         for episode in episodes:
-            self.episode_combo.addItem(f"第 {episode:02d} 集", episode)
+            self.episode_combo.addItem(f"第 {episode:02d} 集", userData=episode)
         self._update_controls()
 
     def set_running(self, running: bool) -> None:

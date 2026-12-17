@@ -201,7 +201,7 @@ def test_main_window_selection_and_discovery_errors(tmp_path, qtbot):
     assert len(window.episode_cards) == 2
     assert "已登记" in window.episode_cards[0].source_label.text()
     assert "未登记" in window.episode_cards[1].source_label.text()
-    assert window.detail_tabs.currentWidget() is window.episodes_page
+    assert window.navigation.stack.currentWidget() is window.episodes_page
     assert window.log_panel.log_path == record.project_file.parent / "gui.log"
     assert window.run_panel.episode_combo.count() == 2
     window.log_panel.log_path = tmp_path / "absent" / "gui.log"
@@ -268,6 +268,7 @@ def test_production_inputs_are_accessible_editable_and_keep_full_path(qtbot):
 def test_workbench_theme_is_window_scoped_and_keeps_system_font(qtbot, qapp):
     from PySide6.QtGui import QFontInfo
     from PySide6.QtWidgets import QWidget
+    from qfluentwidgets import PrimaryPushButton
 
     from tenmin.gui.theme import apply_workbench_theme
     from tenmin.gui.widgets.production_panel import ProductionPanel
@@ -288,5 +289,13 @@ def test_workbench_theme_is_window_scoped_and_keeps_system_font(qtbot, qapp):
     assert other.palette() == other_palette
     assert window.font().family() == app_font.family()
     assert QFontInfo(window.font()).pixelSize() >= 13
-    assert window.start_button.minimumSizeHint().height() >= 32
+    # Fluent's own control metrics, not the removed broad native-button QSS.
+    assert isinstance(window.start_button, PrimaryPushButton)
+    reference = PrimaryPushButton("开始制作")
+    qtbot.addWidget(reference)
+    reference.ensurePolished()
+    assert window.start_button.minimumSizeHint() == reference.minimumSizeHint()
+    assert (
+        window.start_button.minimumSizeHint().height() > window.start_button.fontMetrics().height()
+    )
     assert window.styleSheet()

@@ -43,11 +43,24 @@ uv sync --extra asr
 在仓库根目录安装依赖并启动：
 
 ```bash
-uv sync
+uv sync --locked
 uv run tenmin-gui
 ```
 
 GUI 会扫描当前仓库内的 `work/` 目录。首版通过 Python 命令启动，不构建 `.app` 或 `.dmg`。
+
+桌面控件使用锁定的 `PySide6-Fluent-Widgets==1.11.3`（主依赖），仍保留系统标题栏、文件选择器
+及确认框；不需要 full／Pro 功能。更新后先同步依赖，不要跳过同步直接启动。macOS 上该库的
+传递依赖会引入 PyObjC 组件，真实安装增量与验证边界见
+[Fluent 验证记录](docs/gui-fluent-validation.md)，授权要求见
+[第三方说明](docs/third-party-fluent-widgets.md)。此次仅批准本地开发，商业使用／对外分发前
+须由项目所有者确认适用授权，并未给 Tenmin 选择整体许可证。
+
+需要可选引擎时，同步和启动都带上所需 extra，例如
+`uv sync --locked --extra ocr --extra rapidocr` 后使用
+`uv run --extra ocr --extra rapidocr tenmin-gui`；ASR／内容检查按需再加
+`--extra asr`／`--extra content-check`。不带 extra 的同步或启动可能移除原有可选依赖，
+不要以重装环境的方式处理自己的 OCR／ASR 依赖或本地证书设置。
 
 日常制作：在左侧选择番剧 → 选择视频 → 确认集数 → 点击「开始制作」。无需先添加剧集或
 勾选阶段，程序会自动登记这一集并运行到成片。默认不勾选「强制重跑」，复用已完成步骤；
@@ -68,7 +81,7 @@ GUI 会扫描当前仓库内的 `work/` 目录。首版通过 Python 命令启�
 - 失败摘要旁的「查看运行日志」打开该任务所属项目的 `gui.log`，不切换左侧番剧；日志页
   会显示实际文件路径。离开后重新进入「运行日志」，恢复当前选中番剧的日志。成功、带警告、
   检查未成功、失败、正在停止、已停止分别显示；后台清理结束前不能再次提交。
-- 顶部「项目设置」或同名页签打开**同一个**常用设置表单，保存成功有文字反馈，并继续回写
+- 顶部「项目设置」或同名下划线导航打开**同一个**常用设置表单，保存成功有文字反馈，并继续回写
   当前项目的 `project.yaml`，保留注释及其他配置。高级参数仍编辑 YAML；API key 仍放在 `.env`
   或环境变量中，不在 GUI 输入或另存。
 

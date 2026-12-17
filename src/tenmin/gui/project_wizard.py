@@ -5,17 +5,18 @@ from __future__ import annotations
 import re
 
 from PySide6.QtWidgets import (
-    QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
-    QLineEdit,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton, TransparentPushButton
 
+from tenmin.gui.fluent import initialize_fluent
 from tenmin.gui.project_store import ProjectRecord, ProjectStore
+from tenmin.gui.theme import enable_action_focus
 
 _SAFE_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
 _RATE = re.compile(r"[+-]\d+%\Z")
@@ -33,25 +34,26 @@ class ProjectWizard(QDialog):
 
     def __init__(self, store: ProjectStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        initialize_fluent()
         self.store = store
         self.record: ProjectRecord | None = None
         self.setWindowTitle("新建项目")
 
-        self.slug_edit = QLineEdit(self)
+        self.slug_edit = LineEdit(self)
         self.slug_edit.setPlaceholderText("例如: my-show")
-        self.show_edit = QLineEdit(self)
-        self.source_language_combo = QComboBox(self)
-        self.target_language_combo = QComboBox(self)
-        self.provider_combo = QComboBox(self)
-        self.model_edit = QLineEdit(self)
-        self.voice_edit = QLineEdit(self)
-        self.rate_edit = QLineEdit(self)
+        self.show_edit = LineEdit(self)
+        self.source_language_combo = ComboBox(self)
+        self.target_language_combo = ComboBox(self)
+        self.provider_combo = ComboBox(self)
+        self.model_edit = LineEdit(self)
+        self.voice_edit = LineEdit(self)
+        self.rate_edit = LineEdit(self)
         for label, value in _SOURCE_LANGUAGES:
-            self.source_language_combo.addItem(label, value)
+            self.source_language_combo.addItem(label, userData=value)
         for label, value in _TARGET_LANGUAGES:
-            self.target_language_combo.addItem(label, value)
+            self.target_language_combo.addItem(label, userData=value)
         for label, value in _PROVIDERS:
-            self.provider_combo.addItem(label, value)
+            self.provider_combo.addItem(label, userData=value)
         self.source_language_combo.setCurrentIndex(
             self.source_language_combo.findData("ja")
         )
@@ -70,27 +72,35 @@ class ProjectWizard(QDialog):
         self.language_help.setWordWrap(True)
         self.error_label = QLabel(self)
         self.error_label.setWordWrap(True)
-        self.button_box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
-            parent=self,
+        self.confirm_button = PrimaryPushButton("确认", self)
+        self.cancel_button = TransparentPushButton("取消", self)
+        enable_action_focus(
+            self.confirm_button, self.cancel_button, self.provider_combo,
+            self.source_language_combo, self.target_language_combo,
         )
+        self.confirm_button.setDefault(True)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(self.cancel_button)
+        actions.addWidget(self.confirm_button)
 
         fields = QFormLayout()
-        fields.addRow("项目 slug", self.slug_edit)
-        fields.addRow("番剧名称", self.show_edit)
-        fields.addRow("源语言（显示）", self.source_language_combo)
-        fields.addRow("目标语言（显示）", self.target_language_combo)
-        fields.addRow("LLM 提供方", self.provider_combo)
-        fields.addRow("模型", self.model_edit)
-        fields.addRow("配音", self.voice_edit)
-        fields.addRow("语速", self.rate_edit)
+        for label, control in (
+            ("项目 slug", self.slug_edit), ("番剧名称", self.show_edit),
+            ("源语言（显示）", self.source_language_combo),
+            ("目标语言（显示）", self.target_language_combo),
+            ("LLM 提供方", self.provider_combo), ("模型", self.model_edit),
+            ("配音", self.voice_edit), ("语速", self.rate_edit),
+        ):
+            control.setAccessibleName(label)
+            fields.addRow(label, control)
         layout = QVBoxLayout(self)
         layout.addLayout(fields)
         layout.addWidget(self.language_help)
         layout.addWidget(self.error_label)
-        layout.addWidget(self.button_box)
-        self.button_box.accepted.connect(self.accept)
-        self.button_box.rejected.connect(self.reject)
+        layout.addLayout(actions)
+        self.confirm_button.clicked.connect(self.accept)
+        self.cancel_button.clicked.connect(self.reject)
 
     def accept(self) -> None:
         slug = self.slug_edit.text().strip()

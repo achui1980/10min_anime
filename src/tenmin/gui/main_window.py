@@ -12,27 +12,28 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
-    QPushButton,
     QScrollArea,
     QSizePolicy,
     QSplitter,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import PushButton, TransparentPushButton
 
 from tenmin.gui.artifacts import find_artifacts
 from tenmin.gui.config_form import CommonConfigForm
 from tenmin.gui.episode_dialog import EpisodeDialog
 from tenmin.gui.episode_service import EpisodeService
+from tenmin.gui.fluent import initialize_fluent
 from tenmin.gui.import_preview_worker import ImportPreviewWorker
 from tenmin.gui.pipeline_controller import PipelineController
 from tenmin.gui.project_store import ProjectRecord, ProjectStore
 from tenmin.gui.project_wizard import ProjectWizard
 from tenmin.gui.run_state import RunContext, RunState
-from tenmin.gui.theme import apply_workbench_theme
+from tenmin.gui.theme import apply_workbench_theme, enable_action_focus
 from tenmin.gui.widgets.episode_list import EpisodeCard
 from tenmin.gui.widgets.log_panel import LogPanel
+from tenmin.gui.widgets.navigation import WorkbenchNavigation
 from tenmin.gui.widgets.production_panel import ProductionPanel
 from tenmin.gui.widgets.project_list import ProjectList
 from tenmin.gui.widgets.run_panel import RunPanel
@@ -47,6 +48,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, work_dir: Path = Path("work")) -> None:
         super().__init__()
+        initialize_fluent()
         self.setWindowTitle("Tenmin")
         self.resize(1200, 820)
         self.setMinimumSize(1000, 700)
@@ -66,7 +68,7 @@ class MainWindow(QMainWindow):
         self.project_list.project_selected.connect(self._select_project)
         self.project_list.create_requested.connect(self._create_project)
         self.project_list.trash_requested.connect(self._trash_project)
-        self.detail_tabs = QTabWidget(self)
+        self.navigation = WorkbenchNavigation(self)
         self.episodes_page = QWidget(self)
         episodes_layout = QHBoxLayout(self.episodes_page)
         episodes_layout.setContentsMargins(8, 8, 8, 8)
@@ -87,8 +89,8 @@ class MainWindow(QMainWindow):
         self.episode_layout = QVBoxLayout(self.episode_container)
         self.episode_layout.setContentsMargins(0, 0, 0, 0)
         self.episode_layout.setSpacing(16)
-        self.add_episode_button = QPushButton("添加剧集", self.episode_container)
-        self.import_directory_button = QPushButton("导入目录", self.episode_container)
+        self.add_episode_button = TransparentPushButton("添加剧集", self.episode_container)
+        self.import_directory_button = TransparentPushButton("导入目录", self.episode_container)
         self.add_episode_button.clicked.connect(self._add_episode)
         self.import_directory_button.clicked.connect(self._import_directory)
         management.addWidget(self.add_episode_button)
@@ -103,7 +105,7 @@ class MainWindow(QMainWindow):
         self.run_panel = RunPanel(parent=self.episodes_page)
         self.run_panel.start_requested.connect(self._start_run)
         self.run_panel.stop_requested.connect(self.controller.stop)
-        self.advanced_toggle = QPushButton("高级：分阶段运行", self.episodes_page)
+        self.advanced_toggle = TransparentPushButton("高级：分阶段运行", self.episodes_page)
         self.advanced_toggle.setCheckable(True)
         self.advanced_toggle.toggled.connect(self.run_panel.setVisible)
         self.run_panel.hide()
@@ -122,7 +124,7 @@ class MainWindow(QMainWindow):
         workspace.setStretchFactor(0, 1)
         workspace.setSizes([600, 280])
         episodes_layout.addWidget(workspace)
-        self.detail_tabs.addTab(self.episodes_page, "制作与剧集")
+        self.navigation.add_page("production", "制作与剧集", self.episodes_page)
         self.settings_page = QWidget(self)
         self.settings_layout = QVBoxLayout(self.settings_page)
         self.settings_label = QLabel("请选择项目", self.settings_page)
@@ -130,7 +132,7 @@ class MainWindow(QMainWindow):
         self.settings_layout.addWidget(self.settings_label)
         self.config_form: CommonConfigForm | None = None
         self.settings_scroll = self._scroll(self.settings_page)
-        self.detail_tabs.addTab(self.settings_scroll, "项目设置")
+        self.navigation.add_page("settings", "项目设置", self.settings_scroll)
         self.log_page = QWidget(self)
         self.log_layout = QVBoxLayout(self.log_page)
         self.log_identity = QLabel(self.log_page)
@@ -141,7 +143,7 @@ class MainWindow(QMainWindow):
         self.log_error.setWordWrap(True)
         self.log_layout.addWidget(self.log_error)
         self.log_panel: LogPanel | None = None
-        self.detail_tabs.addTab(self.log_page, "运行日志")
+        self.navigation.add_page("logs", "运行日志", self.log_page)
         self.episode_cards: list[EpisodeCard] = []
         self.detail_error = QLabel(self)
         self.detail_error.setWordWrap(True)
@@ -162,16 +164,21 @@ class MainWindow(QMainWindow):
         heading.addWidget(self.show_title)
         heading.addWidget(self.show_description)
         header.addLayout(heading, 1)
-        self.settings_button = QPushButton("项目设置", detail)
+        self.settings_button = TransparentPushButton("项目设置", detail)
+        enable_action_focus(
+            self.settings_button, self.add_episode_button, self.import_directory_button,
+            self.advanced_toggle,
+            *self.navigation.pivot.findChildren(PushButton),
+        )
         self.settings_button.setAccessibleName("打开当前番剧的项目设置")
         self.settings_button.clicked.connect(
-            lambda: self.detail_tabs.setCurrentWidget(self.settings_scroll)
+            lambda: self.navigation.set_current("settings")
         )
         header.addWidget(self.settings_button)
         detail_layout.addLayout(header)
         self.detail_error.setProperty("textRole", "error")
         detail_layout.addWidget(self.detail_error)
-        detail_layout.addWidget(self.detail_tabs, 1)
+        detail_layout.addWidget(self.navigation, 1)
         splitter = QSplitter(self)
         splitter.addWidget(self.project_list)
         splitter.addWidget(detail)
@@ -179,7 +186,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([240, 960])
         self.setCentralWidget(splitter)
-        self.detail_tabs.currentChanged.connect(self._destination_changed)
+        self.navigation.currentChanged.connect(self._destination_changed)
         self.project_list.list_widget.currentItemChanged.connect(self._project_selection_changed)
         self.artifact_open_requested.connect(self._open_artifact)
         self.controller.running_changed.connect(self._running_changed)
@@ -454,13 +461,13 @@ class MainWindow(QMainWindow):
         self._running_changed(self.controller.running)
         self._show_log(config.root / "gui.log")
 
-    def _destination_changed(self, _index: int) -> None:
-        if self.detail_tabs.currentWidget() is self.log_page and self._record is not None:
+    def _destination_changed(self, key: str) -> None:
+        if key == "logs" and self._record is not None:
             self._show_log(self._record.project_file.parent / "gui.log")
 
     def _open_task_log(self, path: Path) -> None:
         """Use the single log destination without changing selected-show identity."""
-        self.detail_tabs.setCurrentWidget(self.log_page)
+        self.navigation.set_current("logs")
         self._show_log(path)
 
     def _show_log(self, path: Path) -> None:

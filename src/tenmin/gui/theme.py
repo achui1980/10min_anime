@@ -1,7 +1,7 @@
-"""Owned workbench surfaces and text, without overriding Fluent controls."""
+"""Owned surfaces/text and an opt-in keyboard-focus correction for owned actions."""
 
 from PySide6.QtGui import QFont, QFontInfo
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QAbstractButton, QCheckBox, QWidget
 
 from tenmin.gui.fluent import initialize_fluent
 
@@ -45,6 +45,25 @@ ProjectList > QListWidget:focus, LogPanel > QPlainTextEdit:focus {{
     border: 2px solid {PRIMARY};
 }}
 """
+
+
+def enable_action_focus(*buttons: QAbstractButton) -> None:
+    """Opt owned actions/choices into visible focus, retaining Fluent's other states.
+
+    Fluent 1.11.3 paints identical focused/unfocused buttons on this host. A local,
+    property-scoped rule is necessary because each Fluent control owns its QSS;
+    a parent rule cannot override it. Unmarked third-party descendants are untouched.
+    """
+    for button in buttons:
+        if button.property("tenminActionFocus"):
+            continue
+        button.setProperty("tenminActionFocus", True)
+        rule = (
+            'QCheckBox[tenminActionFocus="true"]:focus:enabled { border: 2px solid #153C2E; }'
+            if isinstance(button, QCheckBox) else
+            'QPushButton[tenminActionFocus="true"]:focus:enabled { border: 2px solid #153C2E; }'
+        )
+        button.setStyleSheet(button.styleSheet() + "\n" + rule)
 
 
 def apply_workbench_theme(window: QWidget) -> None:

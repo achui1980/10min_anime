@@ -9,18 +9,16 @@ from typing import Any
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
     QFormLayout,
     QGroupBox,
     QLabel,
-    QLineEdit,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import CheckBox, ComboBox, LineEdit, PrimaryPushButton
 
 from tenmin.config import ProjectConfig
+from tenmin.gui.theme import enable_action_focus
 from tenmin.pipeline import dump_round_trip, load_round_trip
 
 _PROVIDERS = (
@@ -85,17 +83,18 @@ class CommonConfigForm(QWidget):
     def __init__(self, project_file: Path, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.project_file = Path(project_file)
-        self.provider_combo = QComboBox(self)
+        self.provider_combo = ComboBox(self)
         for label, value in _PROVIDERS:
-            self.provider_combo.addItem(label, value)
-        self.model_edit = QLineEdit(self)
-        self.voice_edit = QLineEdit(self)
-        self.rate_edit = QLineEdit(self)
-        self.hardsub_checkbox = QCheckBox("片源为硬字幕", self)
-        self.subtitle_font_edit = QLineEdit(self)
+            self.provider_combo.addItem(label, userData=value)
+        self.model_edit = LineEdit(self)
+        self.voice_edit = LineEdit(self)
+        self.rate_edit = LineEdit(self)
+        self.hardsub_checkbox = CheckBox("片源为硬字幕", self)
+        self.subtitle_font_edit = LineEdit(self)
         self.status_label = QLabel(self)
         self.status_label.setWordWrap(True)
-        self.save_button = QPushButton("保存项目设置", self)
+        self.save_button = PrimaryPushButton("保存项目设置", self)
+        enable_action_focus(self.save_button, self.provider_combo, self.hardsub_checkbox)
         self.save_button.setProperty("actionRole", "primary")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)

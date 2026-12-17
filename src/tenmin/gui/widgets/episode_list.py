@@ -3,7 +3,10 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from qfluentwidgets import PushButton, TransparentPushButton
+
+from tenmin.gui.theme import enable_action_focus
 
 
 class EpisodeCard(QWidget):
@@ -56,7 +59,8 @@ class EpisodeCard(QWidget):
             ("script", "解说稿", script),
             ("report", "报告", report),
         ):
-            button = QPushButton(title, self)
+            button = (PushButton if name == "mp4" else TransparentPushButton)(title, self)
+            enable_action_focus(button)
             button.setAccessibleName(f"第 {episode:02d} 集 · {title}")
             button.setToolTip(str(path) if path is not None else f"尚无{title}文件")
             button.setEnabled(path is not None and Path(path).is_file())

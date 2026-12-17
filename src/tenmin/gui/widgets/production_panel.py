@@ -4,18 +4,24 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
-    QPushButton,
     QSizePolicy,
-    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import (
+    CheckBox,
+    LineEdit,
+    PrimaryPushButton,
+    PushButton,
+    SpinBox,
+    TransparentPushButton,
+)
+
+from tenmin.gui.theme import enable_action_focus
 
 
 class ProductionPanel(QWidget):
@@ -43,11 +49,11 @@ class ProductionPanel(QWidget):
         explanation.setWordWrap(True)
         explanation.setProperty("textRole", "secondary")
         layout.addWidget(explanation)
-        self.video_edit = QLineEdit(self)
+        self.video_edit = LineEdit(self)
         self.video_edit.setPlaceholderText("选择或输入视频文件路径")
         self.video_edit.setAccessibleName("视频文件路径")
         self.video_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.choose_button = QPushButton("选择视频…", self)
+        self.choose_button = PushButton("选择视频…", self)
         self.choose_button.setAccessibleName("选择视频文件")
         self.choose_button.setToolTip("打开系统文件选择器，选择本集视频")
         chooser = QWidget(self)
@@ -55,7 +61,7 @@ class ProductionPanel(QWidget):
         chooser_layout.setContentsMargins(0, 0, 0, 0)
         chooser_layout.addWidget(self.video_edit, 1)
         chooser_layout.addWidget(self.choose_button)
-        self.episode_spin = QSpinBox(self)
+        self.episode_spin = SpinBox(self)
         self.episode_spin.setRange(1, 999999)
         self.episode_spin.setAccessibleName("确认制作集数")
         self.episode_spin.setToolTip("请确认视频对应的集号，登记与制作都使用此集号")
@@ -66,7 +72,7 @@ class ProductionPanel(QWidget):
         fields.addRow("视频", chooser)
         fields.addRow("集数（请确认）", self.episode_spin)
         layout.addLayout(fields)
-        self.force_checkbox = QCheckBox("强制重跑", self)
+        self.force_checkbox = CheckBox("强制重跑", self)
         self.force_checkbox.setChecked(False)
         self.force_checkbox.setAccessibleName("强制重跑所有制作步骤")
         self.force_checkbox.setToolTip("默认复用已完成步骤；勾选等同于 --force")
@@ -76,11 +82,14 @@ class ProductionPanel(QWidget):
         reuse.setProperty("textRole", "secondary")
         layout.addWidget(reuse)
         controls = QHBoxLayout()
-        self.start_button = QPushButton("开始制作", self)
+        self.start_button = PrimaryPushButton("开始制作", self)
         self.start_button.setProperty("actionRole", "primary")
         self.start_button.setAccessibleName("开始制作本集")
         self.start_button.setToolTip("登记所选视频并按项目配置开始完整制作")
-        self.stop_button = QPushButton("停止", self)
+        self.stop_button = TransparentPushButton("停止", self)
+        enable_action_focus(
+            self.choose_button, self.start_button, self.stop_button, self.force_checkbox,
+        )
         self.stop_button.setAccessibleName("停止当前制作任务")
         self.stop_button.setToolTip("请求停止，待后台清理完成后可再次制作")
         controls.addWidget(self.start_button)

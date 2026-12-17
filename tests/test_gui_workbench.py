@@ -8,6 +8,23 @@ from tenmin.gui.main_window import MainWindow
 from tenmin.gui.project_store import ProjectStore
 
 
+def test_task_log_route_keeps_task_project_while_another_is_selected(tmp_path, qtbot):
+    store = ProjectStore(tmp_path)
+    task = store.create(slug="task", show="Task")
+    selected = store.create(slug="selected", show="Selected")
+    window = MainWindow(tmp_path)
+    qtbot.addWidget(window)
+    window._select_project(selected)
+    path = task.project_file.parent / "gui.log"
+    window._open_task_log(path)
+    assert window.navigation.current_key() == "logs"
+    assert window.navigation.stack.currentWidget() is window.log_page
+    assert window.log_panel.log_path == path
+    assert window._record == selected
+    window._open_task_log(path)
+    assert window.log_panel.log_path == path
+
+
 def test_empty_workbench_guides_without_fabricated_tasks(tmp_path, qtbot):
     window = MainWindow(tmp_path)
     qtbot.addWidget(window)
@@ -43,14 +60,15 @@ def test_workspace_scrolls_and_keeps_settings_reachable(tmp_path, qtbot, size):
         window.production_panel.mapTo(window, window.production_panel.rect().topLeft()).x()
     )
     window.settings_button.click()
-    assert window.detail_tabs.currentWidget() is window.settings_scroll
+    assert window.navigation.current_key() == "settings"
+    assert window.navigation.stack.currentWidget() is window.settings_scroll
     assert window.settings_scroll.widget() is window.settings_page
     form = window.config_form
     form.model_edit.setText("saved-model")
     form.save_button.click()
     assert form.status_label.text() == "设置已保存"
     assert ProjectStore(tmp_path).load(record).llm.model == "saved-model"
-    window.detail_tabs.setCurrentWidget(window.episodes_page)
+    window.navigation.set_current("production")
     window.production_panel.video_edit.setFocus()
     qtbot.keyClick(window.production_panel.video_edit, Qt.Key.Key_Tab)
     assert window.focusWidget() is window.production_panel.choose_button

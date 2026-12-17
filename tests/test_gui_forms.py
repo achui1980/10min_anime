@@ -2,12 +2,13 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialogButtonBox, QGroupBox, QLabel
+from PySide6.QtWidgets import QGroupBox, QLabel
 
 from tenmin.config import load_project
 from tenmin.gui.config_form import CommonConfigForm, apply_common_config
 from tenmin.gui.project_store import ProjectStore
 from tenmin.gui.project_wizard import ProjectWizard
+from tenmin.pipeline import load_round_trip
 
 
 def test_apply_common_config_preserves_comments_and_unexposed_values(tmp_path: Path):
@@ -107,6 +108,11 @@ def test_common_config_form_saves_selected_values(qtbot, tmp_path: Path):
     assert config.render.subtitle_font_name == "Custom Font"
     assert config.target_seconds == 321
     assert "# keep unrelated creative setting" in record.project_file.read_text(encoding="utf-8")
+    _, data = load_round_trip(record.project_file)
+    assert set(data) == {"show", "slug", "target_seconds", "llm", "render", "ocr"}
+    assert set(data["llm"]) == {"provider", "model"}
+    assert set(data["render"]) == {"voice", "rate", "subtitle_font_name"}
+    assert set(data["ocr"]) == {"enabled"}
     assert {group.title() for group in form.findChildren(QGroupBox)} == {
         "解说模型", "配音", "字幕与片源",
     }
@@ -157,7 +163,7 @@ def test_project_wizard_exposes_fields_and_creates_using_valid_values(qtbot, tmp
     wizard.rate_edit.setText("+10%")
 
     qtbot.mouseClick(
-        wizard.button_box.button(QDialogButtonBox.StandardButton.Ok),
+        wizard.confirm_button,
         Qt.MouseButton.LeftButton,
     )
 
@@ -216,7 +222,7 @@ def test_project_wizard_rejects_unsupported_provider(qtbot, tmp_path: Path):
     wizard.slug_edit.setText("valid-slug")
     wizard.show_edit.setText("Valid Show")
     wizard.model_edit.setText("valid-model")
-    wizard.provider_combo.addItem("Unsupported", "unsupported")
+    wizard.provider_combo.addItem("Unsupported", userData="unsupported")
     wizard.provider_combo.setCurrentIndex(wizard.provider_combo.count() - 1)
 
     wizard.accept()

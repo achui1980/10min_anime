@@ -3,9 +3,11 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from qfluentwidgets import TransparentPushButton
 
 from tenmin.gui.run_state import STAGE_LABELS, RunState
+from tenmin.gui.theme import enable_action_focus
 
 STATUS_TEXT = {
     "pending": "等待中", "running": "进行中", "completed": "已完成",
@@ -51,7 +53,8 @@ class TaskStatusPanel(QWidget):
         self.detail_label.setProperty("textRole", "secondary")
         self.cleanup_label = self._label()
         self.cleanup_label.setProperty("textRole", "secondary")
-        self.log_button = QPushButton("查看运行日志", self)
+        self.log_button = TransparentPushButton("查看运行日志", self)
+        enable_action_focus(self.log_button)
         self.log_button.setAccessibleName("查看本次任务的运行日志")
         layout.addWidget(self.detail_label)
         layout.addWidget(self.cleanup_label)

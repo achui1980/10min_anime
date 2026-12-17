@@ -90,8 +90,10 @@ def test_fluent_initialization_is_once_and_never_saves(qapp, monkeypatch):
 
     monkeypatch.setattr(fluent, "_initialized", False)
     theme, color = Mock(), Mock()
+    families = Mock()
     monkeypatch.setattr(fluent, "setTheme", theme)
     monkeypatch.setattr(fluent, "setThemeColor", color)
+    monkeypatch.setattr(fluent, "setFontFamilies", families)
     fluent.initialize_fluent()
     fluent.initialize_fluent()
     theme.assert_called_once_with(Theme.LIGHT, save=False)
@@ -99,6 +101,9 @@ def test_fluent_initialization_is_once_and_never_saves(qapp, monkeypatch):
     args, kwargs = color.call_args
     assert args[0].name() == "#28765b"
     assert kwargs == {"save": False}
+    from PySide6.QtGui import QFontInfo
+
+    families.assert_called_once_with([QFontInfo(qapp.font()).family()], save=False)
 
 
 def test_failed_initialization_can_be_retried(qapp, monkeypatch):

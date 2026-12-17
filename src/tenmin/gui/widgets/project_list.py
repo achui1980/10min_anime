@@ -6,12 +6,13 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import TransparentPushButton
 
 from tenmin.gui.project_store import ProjectRecord, ProjectStore
+from tenmin.gui.theme import enable_action_focus
 
 
 class ProjectList(QWidget):
@@ -40,8 +41,9 @@ class ProjectList(QWidget):
         self.discovery_errors.setWordWrap(True)
         self.discovery_errors.setTextFormat(Qt.TextFormat.PlainText)
         self.discovery_errors.setProperty("textRole", "error")
-        self.create_button = QPushButton("新建项目", self)
-        self.trash_button = QPushButton("移至废纸篓", self)
+        self.create_button = TransparentPushButton("新建项目", self)
+        self.trash_button = TransparentPushButton("移至废纸篓", self)
+        enable_action_focus(self.create_button, self.trash_button)
         self.trash_button.setProperty("actionRole", "danger")
         self.trash_button.setToolTip("将所选番剧项目移至废纸篓")
         self.trash_button.setEnabled(False)

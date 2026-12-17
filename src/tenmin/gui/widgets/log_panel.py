@@ -4,7 +4,10 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QPlainTextEdit, QVBoxLayout, QWidget
+from qfluentwidgets import TransparentPushButton
+
+from tenmin.gui.theme import enable_action_focus
 
 
 def _without_terminator(text: str) -> str:
@@ -43,7 +46,8 @@ class LogPanel(QWidget):
         self.full_text.setAccessibleName("完整运行日志")
         self.full_text.setReadOnly(True)
         self.full_text.hide()
-        self.expand_button = QPushButton("展开完整日志", self)
+        self.expand_button = TransparentPushButton("展开完整日志", self)
+        enable_action_focus(self.expand_button)
         self.expand_button.setCheckable(True)
         self.expand_button.toggled.connect(self._toggle_full)
         layout.addWidget(self.recent_text)
