@@ -17,6 +17,7 @@ dependencies = [
     "ruamel-yaml>=0.19.1",
     "numpy>=2.0",
     "pyside6>=6.8",
+    "PySide6-Fluent-Widgets==1.11.3",
 ]
 
 [project.optional-dependencies]
