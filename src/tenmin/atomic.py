@@ -10,7 +10,7 @@
 `from tenmin.render.audio import mix_audio`，所以 `render/*` 反过来 import
 `pipeline` 会直接成环；而这套逻辑 `pipeline`（写 json/txt/拷 SRT/改写 yaml）和
 `render/{audio,video}`（包 ffmpeg 输出）两边都要用。跟 `tenmin/intervals.py`
-同样是一个「不 import 任何 tenmin 模块」的叶子层，谁都可以放心依赖。
+同样不 import 管线或阶段模块；仅依赖独立的 media_cancel 取消边界。
 
 结构刻意跟 `render/tts.py` 的 `EdgeTTSEngine.synthesize` 对齐（同样的「异常路径
 unlink、成功路径 replace」），而且那边现在也直接用本模块的 `atomic_path` —— 全仓
@@ -24,6 +24,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from os import PathLike
 from pathlib import Path
+
+from tenmin.media_cancel import checkpoint
 
 PART_SUFFIX = ".part"
 
@@ -62,11 +64,13 @@ def atomic_path(path: Path) -> Iterator[Path]:
     掉的，那个文件还在，直接往上写会得到「新数据覆盖旧数据的前半段」这种更坏的形态。
     """
     path = Path(path)
+    checkpoint()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = part_path(path)
     tmp.unlink(missing_ok=True)
     try:
         yield tmp
+        checkpoint()
         # replace 也在 try 里：它自己失败（盘满、权限、目标是个目录）时同样不该把临时
         # 文件留在磁盘上。os.replace 是原子的，所以它抛异常就意味着「什么都没发生」，
         # 删掉 tmp 是安全的。

@@ -9,6 +9,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 
+from tenmin.media_cancel import MediaCancellation
 from tenmin.progress import ProgressReporter
 
 
@@ -79,6 +80,7 @@ class PipelineWorker(QRunnable):
         self._run_callable = run_callable
         self._guard = threading.Lock()
         self._stop_requested = False
+        self._media = MediaCancellation()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Future[Any] | None = None
 
@@ -87,8 +89,9 @@ class PipelineWorker(QRunnable):
             if self._stop_requested:
                 return
             self._stop_requested = True
+            self._media.request_stop()
             if self._loop is not None and self._task is not None:
-                self._loop.call_soon_threadsafe(self._task.cancel)
+                self._loop.call_soon_threadsafe(self._media.cancel_task, self._task)
 
     async def _execute(self) -> Any:
         with self._guard:
@@ -103,7 +106,9 @@ class PipelineWorker(QRunnable):
             if self._stop_requested:
                 task.cancel()
         try:
-            return await task
+            result = await task
+            self._media.check()
+            return result
         finally:
             with self._guard:
                 self._loop = None
@@ -112,7 +117,9 @@ class PipelineWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         try:
-            result = asyncio.run(self._execute())
+            with self._media.activate():
+                result = asyncio.run(self._execute())
+            self._media.check()
         except asyncio.CancelledError:
             self.signals.stopped.emit()
         except Exception as error:

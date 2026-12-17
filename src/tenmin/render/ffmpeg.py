@@ -13,6 +13,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import IO
 
+from tenmin.media_cancel import capture_run, checkpoint, owned_popen
+
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
 # 字体可用性只能靠 fontconfig 的 fc-list 查（ffmpeg 自己测不出来，见 font_available）。
@@ -163,7 +165,7 @@ def run(args: list[str], *, ffmpeg: str = FFMPEG, timeout: float | None = None) 
     _require_binary(ffmpeg)
     argv = [ffmpeg, "-nostdin", *args]
     try:
-        completed = subprocess.run(
+        completed = capture_run(
             argv,
             capture_output=True,
             text=True,
@@ -220,7 +222,7 @@ def _probe_field(
     # `Failed to set value '-v' for option 'nostdin': Option not found` 并退出 1。
     # 它这边只能靠 stdin=DEVNULL 防抢 TTY。
     try:
-        completed = subprocess.run(
+        completed = capture_run(
             args,
             capture_output=True,
             text=True,
@@ -374,7 +376,7 @@ def _probe_capabilities(ffmpeg: str, flag: str) -> frozenset[str]:
     _require_binary(ffmpeg)
     argv = [ffmpeg, "-nostdin", "-hide_banner", flag]
     try:
-        completed = subprocess.run(
+        completed = capture_run(
             argv,
             capture_output=True,
             text=True,
@@ -575,7 +577,7 @@ def font_available(name: str) -> bool | None:
     if shutil.which(FC_LIST) is None:
         return None
     try:
-        completed = subprocess.run(
+        completed = capture_run(
             [FC_LIST, name, "family"],
             capture_output=True,
             text=True,
@@ -726,7 +728,7 @@ def run_with_progress(
     # 一抛（reporter/rich 出错）或用户 Ctrl-C，ffmpeg 就变成孤儿继续烧 CPU、管道泄漏。
     # kill 必须在 __exit__ 之前：__exit__ 先关管道再 wait()，对一个还在跑的几分钟编码
     # 来说那个 wait() 自己就是一次挂死。
-    with subprocess.Popen(
+    with owned_popen(
         argv,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -743,6 +745,7 @@ def run_with_progress(
 
             block: dict[str, str] = {}
             for line in process.stdout:
+                checkpoint()
                 line = line.strip()
                 if "=" not in line:
                     continue
@@ -754,6 +757,7 @@ def run_with_progress(
                 report(block)
                 if value == "end" and on_progress is not None:
                     on_progress(1.0)
+                checkpoint()
                 block.clear()
             # 没有以 progress= 收尾的残块也要报一次：ffmpeg 被 kill / 提前断流时最后
             # 那个块是不完整的，丢掉它等于把「实际跑到哪」这条信息扔了。
@@ -766,6 +770,9 @@ def run_with_progress(
             stderr = "".join(drained)
         except BaseException:
             process.kill()
+            process.wait()
+            if "drainer" in locals():
+                drainer.join(STDERR_DRAIN_TIMEOUT_SECONDS)
             raise
     if returncode != 0:
         raise FFmpegError(
@@ -803,7 +810,7 @@ def run_raw_frames(
         raise ValueError(f"frame_size 必须是正数，收到 {frame_size}")
     _require_binary(ffmpeg)
     argv = [ffmpeg, "-nostdin", "-nostats", *args]
-    with subprocess.Popen(
+    with owned_popen(
         argv,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -817,17 +824,23 @@ def run_raw_frames(
 
             leftover = 0
             while True:
+                checkpoint()
                 frame = process.stdout.read(frame_size)
+                checkpoint()
                 if len(frame) < frame_size:
                     leftover = len(frame)
                     break
                 on_frame(frame)
+                checkpoint()
 
             returncode = process.wait()
             drainer.join(STDERR_DRAIN_TIMEOUT_SECONDS)
             stderr = "".join(drained)
         except BaseException:
             process.kill()
+            process.wait()
+            if "drainer" in locals():
+                drainer.join(STDERR_DRAIN_TIMEOUT_SECONDS)
             raise
     if returncode != 0:
         raise FFmpegError(
@@ -881,7 +894,7 @@ def run_pcm(
         "pcm_s16le",
         "-",
     ]
-    completed = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL)
+    completed = capture_run(argv, capture_output=True, stdin=subprocess.DEVNULL)
     if completed.returncode != 0:
         raise FFmpegError(
             f"ffmpeg 退出码 {completed.returncode}，命令：\n"
