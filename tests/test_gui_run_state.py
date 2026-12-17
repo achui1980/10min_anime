@@ -260,13 +260,28 @@ def test_empty_count_substep_keeps_text_but_stage_start_clears_stale_detail():
     state.begin(RunContext(Path("project.yaml"), "A", 2, ("script", "voice")))
     state.substep("script", 0, 0, "等待模型")
     state.substep("script", 1, 3, "")
-    assert state.current_operation == "已完成 1/3 · 等待模型"
+    assert state.current_operation == "进度 1/3 · 等待模型"
     assert state.stages["script"].detail == "等待模型"
     state.stage_started("voice")
     assert state.current_operation == "正在合成配音"
     assert state.detail_stage is None
     state.stage_started("script")
     assert state.stages["script"].detail == ""
+
+
+def test_script_draft_round_start_count_does_not_claim_completed_work():
+    state = RunState()
+    state.begin(RunContext(Path("project.yaml"), "A", 2, ("script",)))
+    state.stage_started("script")
+    # single.py emits this before awaiting the first draft; 6 is an upper bound.
+    total_rounds = 6
+    state.substep("script", 1, total_rounds, "生成初稿")
+    assert state.current_operation == "进度 1/6 · 生成初稿"
+    assert state.history[-1] == "进度 1/6 · 生成初稿"
+    assert "完成" not in state.current_operation
+    assert state.stages["script"] == StageState("running", 1, 6, "生成初稿")
+    state.finish(result="failed", message="初稿请求失败")
+    assert state.history[-2:] == ["进度 1/6 · 生成初稿", "制作失败 · 初稿请求失败"]
 
 
 def test_history_bounded_ignored_events_terminal_and_reset():

@@ -300,11 +300,28 @@ def test_inline_history_is_bounded_and_scrolls_to_latest_factual_count(qtbot, tm
     qtbot.wait(10)
     lines = panel.live_text.toPlainText().splitlines()
     assert len(lines) == 200
-    assert lines[0] == "已完成 6/205 · 配音段 6"
-    assert lines[-1] == "已完成 205/205 · 配音段 205"
+    assert lines[0] == "进度 6/205 · 配音段 6"
+    assert lines[-1] == "进度 205/205 · 配音段 205"
     assert panel.operation_label.text() == lines[-1]
-    assert panel.detail_label.text() == lines[-1]
+    assert panel.detail_label.text() == "已完成 205/205 · 配音段 205"
     assert "尚未开始" in panel.stage_labels["voice"].text()
     scroll = panel.live_text.verticalScrollBar()
     assert scroll.maximum() > 0
     assert scroll.value() == scroll.maximum()
+
+
+def test_script_round_start_is_neutral_in_operation_and_record_not_secondary_detail(
+    qtbot, tmp_path,
+):
+    panel = make_panel(qtbot)
+    state = RunState()
+    state.begin(RunContext(tmp_path / "project.yaml", "番剧", 2, ("script",)))
+    state.stage_started("script")
+    total_rounds = 6
+    state.substep("script", 1, total_rounds, "生成初稿")
+    panel.render(state)
+    assert panel.operation_label.text() == "进度 1/6 · 生成初稿"
+    assert panel.live_text.toPlainText().splitlines()[-1] == "进度 1/6 · 生成初稿"
+    assert "完成" not in panel.operation_label.text()
+    assert panel.detail_label.text() == "已完成 1/6 · 生成初稿"
+    assert "进行中" in panel.stage_labels["script"].text()

@@ -110,3 +110,118 @@ Capture emitted the existing missing `Segoe UI` font-alias warning and QFluentWi
 - History follows observed arrival order (including concurrent graph-fetch requests); it does not imply causal completion or synthesize timestamps/transitions.
 - The editor rewrites at most 200 retained events on actual content changes; repaint leaves selection intact. New events intentionally resume bottom scrolling.
 - Stage-collapse defaults apply at widget construction; an explicit user's expand/collapse choice is retained across renders/runs.
+
+## P2 follow-up — neutral observed-count wording
+
+Read the complete `.superpowers/gui-live-progress-review.md` and this report. Verified the finding against `src/tenmin/script/single.py:363-385`: `total_rounds` is an upper bound on possible model-call rounds, `report_step` increments/emits the round index at its start, and `draft` emits `生成初稿` before awaiting `provider.complete`. A positive count is therefore not a universal completion contract.
+
+### Scoped correction
+
+- Changed only the new `RunState` operation/history count prefix from `已完成 n/m` to neutral `进度 n/m`, with a comment explaining start-count producers. No percent or completion inference is added.
+- Added state and widget regressions using the actual event shape `substep("script", 1, total_rounds, "生成初稿")`, with a representative upper bound of 6. They assert `进度 1/6 · 生成初稿`, no completion wording in the prominent operation, retained running status/raw counts/detail, and retained neutral history when the initial request fails.
+- Updated the prior new incorrect operation/history expectations, including count-only updates and the bounded voice record. Voice numeric counts remain exactly 6/205 and 205/205; the existing secondary detail still asserts `已完成 205/205 · 配音段 205`.
+- The widget regression explicitly retains the pre-existing secondary script detail `已完成 1/6 · 生成初稿`; changing that unrelated historical presentation is outside this correction.
+- Producers, controller, pipeline, widget implementation, raw events/disk log writer, and lifecycle are unchanged. Existing review files are untouched and unstaged. No subagents, merge/push, original checkout edits, or old SDD workspace changes.
+
+### RED command and complete captured pytest output
+
+Tests and corrected expectations were written before the production change. Ran bare project pytest:
+
+```bash
+QT_QPA_PLATFORM=offscreen uv run pytest tests/test_gui_run_state.py tests/test_gui_task_status.py -q
+```
+
+```text
+.......................................FF..............................F [ 98%]
+F                                                                        [100%]
+=================================== FAILURES ===================================
+___ test_empty_count_substep_keeps_text_but_stage_start_clears_stale_detail ____
+tests/test_gui_run_state.py:263: in test_empty_count_substep_keeps_text_but_stage_start_clears_stale_detail
+    assert state.current_operation == "进度 1/3 · 等待模型"
+E   AssertionError: assert '已完成 1/3 · 等待模型' == '进度 1/3 · 等待模型'
+E
+E     - 进度 1/3 · 等待模型
+E     ? ^^
+E     + 已完成 1/3 · 等待模型
+E     ? ^^^
+______ test_script_draft_round_start_count_does_not_claim_completed_work _______
+tests/test_gui_run_state.py:279: in test_script_draft_round_start_count_does_not_claim_completed_work
+    assert state.current_operation == "进度 1/6 · 生成初稿"
+E   AssertionError: assert '已完成 1/6 · 生成初稿' == '进度 1/6 · 生成初稿'
+E
+E     - 进度 1/6 · 生成初稿
+E     ? ^^
+E     + 已完成 1/6 · 生成初稿
+E     ? ^^^
+______ test_inline_history_is_bounded_and_scrolls_to_latest_factual_count ______
+tests/test_gui_task_status.py:303: in test_inline_history_is_bounded_and_scrolls_to_latest_factual_count
+    assert lines[0] == "进度 6/205 · 配音段 6"
+E   AssertionError: assert '已完成 6/205 · 配音段 6' == '进度 6/205 · 配音段 6'
+E
+E     - 进度 6/205 · 配音段 6
+E     ? ^^
+E     + 已完成 6/205 · 配音段 6
+E     ? ^^^
+----------------------------- Captured Qt messages -----------------------------
+QtWarningMsg: This plugin does not support propagateSizeHints()
+_ test_script_round_start_is_neutral_in_operation_and_record_not_secondary_detail _
+tests/test_gui_task_status.py:321: in test_script_round_start_is_neutral_in_operation_and_record_not_secondary_detail
+    assert panel.operation_label.text() == "进度 1/6 · 生成初稿"
+E   AssertionError: assert '已完成 1/6 · 生成初稿' == '进度 1/6 · 生成初稿'
+E
+E     - 进度 1/6 · 生成初稿
+E     ? ^^
+E     + 已完成 1/6 · 生成初稿
+E     ? ^^^
+4 failed, 69 passed in 1.27s
+```
+
+Exit **1**. All four failures demonstrate the incorrect completion prefix, not setup errors. The Qt size-hints warning is an offscreen-platform limitation.
+
+### GREEN and verification commands/output
+
+After the minimal production correction, covering tests including `MainWindow` forwarding/raw-log preservation passed:
+
+```bash
+QT_QPA_PLATFORM=offscreen uv run pytest tests/test_gui_run_state.py tests/test_gui_task_status.py tests/test_gui_production.py -q
+```
+
+```text
+Pytest: 114 passed in 7.48s
+```
+
+Exit **0**. Initial Ruff caught an overlong new test signature (E501, 101 > 100); wrapped the signature without changing assertions. Final commands and returned outputs:
+
+```bash
+QT_QPA_PLATFORM=offscreen uv run pytest tests/test_gui_run_state.py tests/test_gui_task_status.py -q
+```
+
+```text
+Pytest: 73 passed in 3.10s
+```
+
+```bash
+QT_QPA_PLATFORM=offscreen uv run pytest tests/test_gui*.py -q
+```
+
+```text
+Pytest: 276 passed in 11.59s
+```
+
+```bash
+rtk proxy uv run ruff check src/tenmin/gui tests/test_gui*.py
+```
+
+```text
+All checks passed!
+```
+
+```bash
+rtk git diff --check
+```
+
+Output: **none**, exit **0**. All final test/lint commands exited **0**. Commands ran only in the requested worktree. The earlier full-suite results above apply to the initial implementation; the full non-GUI suite and native capture were not rerun for this one-line presentation correction, as the follow-up requests covering tests and the GUI suite. No live model/API call was used.
+
+### Remaining concerns
+
+P2's new operation/history completion assertion is removed. No blocking concern remains within this correction. The deliberately untouched pre-existing secondary detail still uses `已完成`, including script round-start counts; this is explicitly outside the requested change. Native/full-window and optional integration limitations from the initial report remain unchanged.

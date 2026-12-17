@@ -128,7 +128,8 @@ class RunState:
             self.detail_stage = stage
             text = operation_text(row.detail)
             if total > 0:
-                text = f"已完成 {current}/{total}" + (f" · {text}" if text else "")
+                # Some producers count starts, not completions (e.g. script rounds).
+                text = f"进度 {current}/{total}" + (f" · {text}" if text else "")
             self.current_operation = text
             self._record(text)
 
