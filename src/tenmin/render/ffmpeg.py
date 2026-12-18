@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import io
+import math
 import re
 import shlex
 import shutil
 import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import copy_context
 from functools import lru_cache
 from pathlib import Path
 from typing import IO
@@ -782,11 +784,119 @@ def run_with_progress(
     return stderr
 
 
+class _FrameTimeAssociation:
+    """Pair monotonic showinfo ordinals with completed callbacks, never wait for PTS.
+
+    Only metadata is retained, at most 64 entries TOTAL. Monotonic watermarks
+    reject duplicates without retaining an ever-growing set of delivered frames.
+    Overflow evicts the oldest unmatched ordinal, not recognition input.
+    """
+
+    def __init__(self, sink: Callable[[int, float], None]) -> None:
+        self._sink = sink
+        self._guard = threading.Lock()
+        self._times: dict[int, float] = {}
+        self._processed: set[int] = set()
+        self._last_time = self._last_processed = self._floor = -1
+        self.notified_count = 0
+        self.error: BaseException | None = None
+
+    @property
+    def pending_count(self) -> int:
+        with self._guard:
+            return len(self._times) + len(self._processed)
+
+    def timestamp(self, index: int, pts: float) -> None:
+        self._accept(index, pts)
+
+    def processed(self, index: int) -> None:
+        self._accept(index, None)
+
+    def _accept(self, index: int, pts: float | None) -> None:
+        event = None
+        with self._guard:
+            if pts is None:
+                if index <= self._last_processed:
+                    return
+                self._last_processed = index
+            else:
+                if index <= self._last_time or not math.isfinite(pts):
+                    return
+                self._last_time = index
+            if index <= self._floor:
+                return
+            if pts is None:
+                if index in self._times:
+                    event = (index, self._times.pop(index))
+                else:
+                    self._processed.add(index)
+            elif index in self._processed:
+                self._processed.remove(index)
+                event = (index, pts)
+            else:
+                self._times[index] = pts
+            if len(self._times) + len(self._processed) > 64:
+                oldest = min(self._times.keys() | self._processed)
+                self._times.pop(oldest, None)
+                self._processed.discard(oldest)
+                self._floor = oldest
+        if event is not None:
+            try:
+                self._sink(*event)
+            except Exception:
+                return
+            with self._guard:
+                self.notified_count += 1
+
+    def check_error(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+
+_LIVE_SHOWINFO = re.compile(
+    r"\[(?P<instance>Parsed_showinfo_\d+ @ [^\]]+)\]\s+"
+    r"n:\s*(?P<index>\d+)\s+pts:\s*\S+\s+pts_time:(?P<pts>\S+)"
+)
+
+
+def _drain_frame_times(
+    stream: IO[str], sink: list[str], association: _FrameTimeAssociation,
+) -> None:
+    """Preserve full stderr while observing one output showinfo instance.
+
+    The caller supplies a single output showinfo. Other filter instances and
+    duplicate frame lines cannot create notifications. Reader-thread cancellation
+    is handed back to the owner, while the pipe continues to be drained for cleanup.
+    """
+    instance = None
+    try:
+        for line in stream:
+            sink.append(line)
+            match = _LIVE_SHOWINFO.search(line)
+            if match is None or association.error is not None:
+                continue
+            if instance is None:
+                instance = match["instance"]
+            if match["instance"] != instance:
+                continue
+            try:
+                pts = float(match["pts"])
+            except ValueError:
+                continue
+            try:
+                association.timestamp(int(match["index"]), pts)
+            except BaseException as error:
+                association.error = error
+    except (ValueError, OSError):  # same shutdown policy as the original _drain
+        pass
+
+
 def run_raw_frames(
     args: list[str],
     *,
     frame_size: int,
     on_frame: Callable[[bytes], None],
+    on_frame_time: Callable[[int, float], None] | None = None,
     ffmpeg: str = FFMPEG,
 ) -> str:
     """跑一条把 rawvideo 写到 stdout 的 ffmpeg，每凑满 frame_size 字节就回调一次 on_frame。
@@ -819,12 +929,23 @@ def run_raw_frames(
         try:
             drained: list[str] = []
             stderr_text = io.TextIOWrapper(process.stderr, encoding="utf-8", errors="replace")
-            drainer = threading.Thread(target=_drain, args=(stderr_text, drained), daemon=True)
+            association = None if on_frame_time is None else _FrameTimeAssociation(on_frame_time)
+            if association is None:
+                drainer = threading.Thread(target=_drain, args=(stderr_text, drained), daemon=True)
+            else:
+                context = copy_context()
+                drainer = threading.Thread(
+                    target=context.run,
+                    args=(_drain_frame_times, stderr_text, drained, association), daemon=True,
+                )
             drainer.start()
 
             leftover = 0
+            ordinal = 0
             while True:
                 checkpoint()
+                if association is not None:
+                    association.check_error()
                 frame = process.stdout.read(frame_size)
                 checkpoint()
                 if len(frame) < frame_size:
@@ -832,10 +953,15 @@ def run_raw_frames(
                     break
                 on_frame(frame)
                 checkpoint()
+                if association is not None:
+                    association.processed(ordinal)
+                ordinal += 1
 
             returncode = process.wait()
             drainer.join(STDERR_DRAIN_TIMEOUT_SECONDS)
             stderr = "".join(drained)
+            if association is not None:
+                association.check_error()
         except BaseException:
             process.kill()
             process.wait()

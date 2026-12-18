@@ -31,6 +31,7 @@ from tenmin import atomic
 from tenmin.config import DEFAULT_RENDER, OcrConfig
 from tenmin.ingest.asr import render_srt
 from tenmin.models import RawCue
+from tenmin.ocr_observation import OcrFrame, OcrPreviewWarning, _ocr_round, publish_ocr
 from tenmin.render import ffmpeg
 
 # 交给 Vision 的图固定这么宽，高度按裁剪区的比例取偶数。720p 与 4K 片源交给 Vision 的
@@ -384,47 +385,65 @@ def recognize_cues(
         )
         report(len(texts))
 
-    stderr = ffmpeg.run_raw_frames(
-        [
-            "-hide_banner",
-            "-v",
-            "info",
-            "-i",
-            str(video),
-            "-map",
-            "0:v:0",
-            "-vf",
-            chain,
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "-",
-        ],
-        frame_size=OCR_WIDTH * out_height,
-        on_frame=on_frame,
-        ffmpeg=ffmpeg_path,
-    )
+    args = [
+        "-hide_banner",
+        "-v",
+        "info",
+        "-i",
+        str(video),
+        "-map",
+        "0:v:0",
+        "-vf",
+        chain,
+        "-fps_mode",
+        "passthrough",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "-",
+    ]
 
-    times = parse_showinfo_pts(stderr)
-    if len(times) != len(texts):
-        raise OCRError(
-            f"{video.name} 抽出 {len(texts)} 帧，showinfo 却报了 {len(times)} 个时间戳，"
-            "帧与时间对不上，不猜。"
+    with _ocr_round(
+        video, "vision", width, height, crop_height, ocr.crop_bottom, ffmpeg_path,
+    ) as observed_round:
+        notified = 0
+
+        def on_frame_time(index: int, pts: float) -> None:
+            nonlocal notified
+            publish_ocr(OcrFrame(observed_round, index, pts))
+            notified += 1
+
+        options = {} if observed_round is None else {"on_frame_time": on_frame_time}
+        try:
+            stderr = ffmpeg.run_raw_frames(
+                args,
+                frame_size=OCR_WIDTH * out_height,
+                on_frame=on_frame,
+                ffmpeg=ffmpeg_path,
+                **options,
+            )
+        finally:
+            if observed_round is not None and notified < len(texts):
+                publish_ocr(OcrPreviewWarning(observed_round, "部分已处理画面的时间关联不可用。"))
+
+        times = parse_showinfo_pts(stderr)
+        if len(times) != len(texts):
+            raise OCRError(
+                f"{video.name} 抽出 {len(texts)} 帧，showinfo 却报了 {len(times)} 个时间戳，"
+                "帧与时间对不上，不猜。"
+            )
+        cues = merge_frames(
+            [FrameText(time=t, text=x) for t, x in zip(times, texts, strict=True)],
+            interval=interval,
+            similarity=ocr.similarity,
+            min_frames=ocr.min_frames,
         )
-    cues = merge_frames(
-        [FrameText(time=t, text=x) for t, x in zip(times, texts, strict=True)],
-        interval=interval,
-        similarity=ocr.similarity,
-        min_frames=ocr.min_frames,
-    )
-    if not cues:
-        raise OCRError(
-            f"{video.name} 的画面上一条字幕都没认出来。检查 ocr.crop_top（现在是 "
-            f"{ocr.crop_top}，裁剪区要框住字幕所在的画面底部），或者这个片源其实没有硬字幕。"
-        )
+        if not cues:
+            raise OCRError(
+                f"{video.name} 的画面上一条字幕都没认出来。检查 ocr.crop_top（现在是 "
+                f"{ocr.crop_top}，裁剪区要框住字幕所在的画面底部），或者这个片源其实没有硬字幕。"
+            )
     if ocr.engine == "vision_rapid":
         from tenmin.ingest.rapid import refine_cues
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from tenmin.ingest.ocr import (
     frame_text,
 )
 from tenmin.models import RawCue
+from tenmin.ocr_observation import OcrFrame, OcrPreviewWarning, _ocr_round, publish_ocr
 from tenmin.render import ffmpeg
 
 
@@ -67,7 +69,8 @@ def _build_engine():
 
 
 def _midpoint_frame(
-    video: Path, midpoint: float, *, chain: str, height: int, ffmpeg_path: str
+    video: Path, midpoint: float, *, chain: str, height: int, ffmpeg_path: str,
+    on_frame_time: Callable[[int, float], None] | None = None,
 ) -> np.ndarray:
     """Read exactly one gray frame through the shared media error/cleanup layer."""
     image = None
@@ -80,13 +83,21 @@ def _midpoint_frame(
         gray = np.frombuffer(raw, dtype=np.uint8).reshape(height, OCR_WIDTH)
         image = np.ascontiguousarray(np.repeat(gray[:, :, None], 3, axis=2))
 
+    # Input -ss resets filter PTS relative to the rounded seek position, including
+    # nonzero container start times. Add the REAL residual, not a guessed midpoint.
+    # Characterized with time-varying VFR FFV1 media at start times 0 and 5 seconds.
+    options = {} if on_frame_time is None else {
+        "on_frame_time": lambda index, pts: on_frame_time(index, float(f"{midpoint:.3f}") + pts),
+    }
     ffmpeg.run_raw_frames(
         [
-            "-hide_banner", "-v", "error", "-ss", f"{midpoint:.3f}",
+            "-hide_banner", "-v", "error" if on_frame_time is None else "info",
+            "-ss", f"{midpoint:.3f}",
             "-i", str(video), "-map", "0:v:0", "-frames:v", "1",
             "-vf", chain, "-f", "rawvideo", "-pix_fmt", "gray", "-",
         ],
         frame_size=frame_size, on_frame=on_frame, ffmpeg=ffmpeg_path,
+        **options,
     )
     if image is None:
         raise OCRError(f"{video.name} 在 {midpoint:.3f} 秒没有抽到中点帧。")
@@ -155,18 +166,39 @@ def refine_cues(
     min_center_y = 0.0 if ocr.crop_bottom is None else height * (1 - ocr.crop_bottom) / crop_height
     refined = []
     fallback = 0
-    for cue in cues:
-        image = _midpoint_frame(
-            video, (cue.start + cue.end) / 2, chain=chain, height=out_height,
-            ffmpeg_path=ffmpeg_path,
-        )
-        result = engine(image, use_cls=False)
-        boxes = _merge_lines(_boxes(result, width=OCR_WIDTH, height=out_height))
-        text = frame_text(boxes, center_tolerance=ocr.center_tolerance, min_center_y=min_center_y)
-        if not text:
-            text = cue.text
-            fallback += 1
-        # RawCue is a Pydantic model, not a dataclass; copy all metadata intact.
-        refined.append(cue.model_copy(update={"text": text}))
+    with _ocr_round(
+        video, "rapid", width, height, crop_height, ocr.crop_bottom, ffmpeg_path,
+    ) as round:
+        processed = notified = 0
+        try:
+            for index, cue in enumerate(cues):
+                actual_pts = None
+
+                def on_frame_time(ordinal: int, pts: float) -> None:
+                    nonlocal actual_pts
+                    actual_pts = pts
+
+                options = {} if round is None else {"on_frame_time": on_frame_time}
+                image = _midpoint_frame(
+                    video, (cue.start + cue.end) / 2, chain=chain, height=out_height,
+                    ffmpeg_path=ffmpeg_path, **options,
+                )
+                result = engine(image, use_cls=False)
+                boxes = _merge_lines(_boxes(result, width=OCR_WIDTH, height=out_height))
+                text = frame_text(
+                    boxes, center_tolerance=ocr.center_tolerance, min_center_y=min_center_y,
+                )
+                if not text:
+                    text = cue.text
+                    fallback += 1
+                # RawCue is a Pydantic model, not a dataclass; copy all metadata intact.
+                refined.append(cue.model_copy(update={"text": text}))
+                processed += 1
+                if round is not None and actual_pts is not None:
+                    publish_ocr(OcrFrame(round, index, actual_pts))
+                    notified += 1
+        finally:
+            if round is not None and notified < processed:
+                publish_ocr(OcrPreviewWarning(round, "部分已处理画面的时间关联不可用。"))
     print(f"  RapidOCR 复识别完成，{len(refined)} 条，空文本回落 {fallback} 条")
     return refined
