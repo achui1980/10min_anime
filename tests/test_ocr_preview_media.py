@@ -5,7 +5,9 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
+from contextvars import copy_context
 from time import perf_counter
 
 import numpy as np
@@ -14,7 +16,7 @@ import pytest
 from tenmin.config import OcrConfig
 from tenmin.ingest import ocr, rapid
 from tenmin.ingest.asr import render_srt
-from tenmin.media_cancel import MediaCancellation
+from tenmin.media_cancel import MediaCancellation, owned_popen
 from tenmin.models import RawCue
 from tenmin.render import ffmpeg
 
@@ -286,3 +288,174 @@ def test_rapid_late_to_early_frames_and_missing_pts_keep_text_only_fallback(medi
     assert result == cues
     assert [e.pts for e in events if isinstance(e, OcrFrame)] == pytest.approx([.9])
     assert sum(isinstance(e, OcrPreviewWarning) for e in events) == 1
+
+
+@pytest.fixture
+def late_pts_child(tmp_path, monkeypatch, request):
+    """Own all test children/threads before startup, even when the owner gets stuck."""
+    children, threads, decoders = [], [], []
+    original_popen, original_thread = subprocess.Popen, threading.Thread
+    ready, release = tmp_path / "owner-blocking", tmp_path / "release-child"
+    blocked = threading.Event()
+    original_owned = ffmpeg.owned_popen
+
+    def cleanup():
+        # This is emergency teardown, never the mechanism that earns test GREEN.
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=3)
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=3)
+                assert not thread.is_alive(), "exact-owned test thread did not exit"
+        for child in children:
+            for stream in (child.stdin, child.stdout, child.stderr):
+                if stream is not None:
+                    stream.close()
+
+    request.addfinalizer(cleanup)  # before ANY child or worker/supervisor startup
+
+    def popen(*args, **kwargs):
+        process = original_popen(*args, **kwargs)
+        children.append(process)
+        return process
+
+    def thread(*args, **kwargs):
+        worker = original_thread(*args, **kwargs)
+        threads.append(worker)
+        return worker
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(threading, "Thread", thread)
+
+    script = """
+import os, pathlib, sys, time
+phase, ready, release = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+sys.stdout.buffer.write(b'x')
+sys.stdout.buffer.flush()
+if phase == 'wait':
+    os.close(1)
+deadline = time.monotonic() + 15
+while not ready.exists():
+    if time.monotonic() > deadline:
+        sys.exit(7)
+    time.sleep(.001)
+sys.stderr.write('[Parsed_showinfo_0 @ 0x1] n: 0 pts: 137 pts_time:1.37\\n')
+sys.stderr.flush()
+while not release.exists():
+    if time.monotonic() > deadline:
+        sys.exit(8)
+    time.sleep(.001)
+"""
+
+    def install(phase):
+        @contextmanager
+        def decoder(argv, **kwargs):
+            with original_owned([
+                sys.executable, "-u", "-c", script, phase, str(ready), str(release),
+            ], **kwargs) as process:
+                decoders.append(process)
+                if phase == "read":
+                    original_read = process.stdout.read
+                    reads = 0
+
+                    def read(size):
+                        nonlocal reads
+                        reads += 1
+                        if reads == 2:
+                            blocked.set()
+                            ready.touch()
+                        return original_read(size)
+
+                    monkeypatch.setattr(process.stdout, "read", read)
+                else:
+                    original_wait = process.wait
+
+                    def wait(*args, **kwargs):
+                        blocked.set()
+                        ready.touch()
+                        return original_wait(*args, **kwargs)
+
+                    monkeypatch.setattr(process, "wait", wait)
+                yield process
+
+        monkeypatch.setattr(ffmpeg, "owned_popen", decoder)
+
+    return install, blocked, release, decoders, threads
+
+
+@pytest.mark.parametrize("phase", ["read", "wait"])
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "ordinary-error"])
+def test_late_pts_sink_error_wakes_only_current_child(
+    late_pts_child, phase, scoped, cancel,
+):
+    install, blocked, release, decoders, threads = late_pts_child
+    install(phase)
+    scope = MediaCancellation()
+    seen, returned = threading.Event(), threading.Event()
+    error = asyncio.CancelledError("late PTS") if cancel else RuntimeError("preview only")
+    outcomes, frames = [], []
+
+    def sink(index, pts):
+        assert (index, pts) == (0, 1.37)
+        assert blocked.is_set()  # PTS cannot precede the owner's next read/wait
+        seen.set()
+        raise error
+
+    def run():
+        try:
+            outcomes.append(ffmpeg.run_raw_frames(
+                [], frame_size=1, on_frame=frames.append, on_frame_time=sink,
+                ffmpeg=sys.executable,
+            ))
+        except BaseException as caught:
+            outcomes.append(caught)
+        finally:
+            returned.set()
+
+    @contextmanager
+    def active_scope():
+        if scoped:
+            with scope.activate():
+                yield
+        else:
+            yield
+
+    # The bystander is a real child in the SAME media scope, not merely an
+    # unrelated process outside it. Context managers/finalizer own its cleanup.
+    @contextmanager
+    def unrelated_child():
+        with owned_popen(
+            [sys.executable, "-c", "import time; time.sleep(15)"],
+            stdin=subprocess.DEVNULL,
+        ) as bystander:
+            try:
+                yield bystander
+            finally:
+                bystander.kill()
+                bystander.wait(timeout=3)
+
+    with active_scope(), unrelated_child() as bystander:
+        context = copy_context()
+        owner = threading.Thread(target=context.run, args=(run,), name="late-pts-owner")
+        owner.start()
+        assert seen.wait(3), "late PTS sink was not reached"
+        if not cancel:
+            assert not returned.wait(.1), "ordinary sink error interrupted decoder"
+            assert decoders[0].poll() is None
+            release.touch()  # ordinary errors require normal child completion
+        assert returned.wait(1), "owner stayed blocked after reader-side cancellation"
+        owner.join(timeout=1)
+        assert not owner.is_alive(), "owner needed emergency fixture cleanup"
+        assert frames == [b"x"]
+        assert decoders[0].poll() is not None
+        assert decoders[0].stdout.closed and decoders[0].stderr.closed
+        assert not any(t.is_alive() for t in threads if t.name != "tenmin-media-stop")
+        assert bystander.poll() is None, "reader error cancelled an unrelated owned child"
+        assert not scope.cancelled.is_set(), "reader error requested whole-task Stop"
+        if cancel:
+            assert outcomes == [error] and outcomes[0] is error
+        else:
+            assert len(outcomes) == 1 and "pts_time:1.37" in outcomes[0]

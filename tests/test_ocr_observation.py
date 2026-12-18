@@ -180,3 +180,31 @@ def test_showinfo_reader_ignores_other_filters_duplicates_and_invalid_pts():
     pair.processed(1)
     assert "".join(drained) == text
     assert events == [(0, 1.37)]
+
+
+def test_reader_cancellation_preserves_exception_and_drains_after_interrupt_error():
+    import io
+
+    from tenmin.render.ffmpeg import _drain_frame_times
+
+    error = asyncio.CancelledError("original sink cancellation")
+
+    def sink(index, pts):
+        raise error
+
+    def interrupt():
+        raise ProcessLookupError("decoder already exited")
+
+    pair = association(sink)
+    pair.processed(0)
+    text = (
+        "[Parsed_showinfo_4 @ 0x2] n: 0 pts: 137 pts_time:1.37 fmt:gray\n"
+        "[Parsed_showinfo_4 @ 0x2] n: 1 pts: 200 pts_time:2 fmt:gray\n"
+        "remaining decoder diagnostics\n"
+    )
+    drained = []
+    _drain_frame_times(io.StringIO(text), drained, pair, interrupt)
+    assert "".join(drained) == text
+    with pytest.raises(asyncio.CancelledError) as caught:
+        pair.check_error()
+    assert caught.value is error

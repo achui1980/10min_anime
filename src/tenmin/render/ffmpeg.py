@@ -861,12 +861,15 @@ _LIVE_SHOWINFO = re.compile(
 
 def _drain_frame_times(
     stream: IO[str], sink: list[str], association: _FrameTimeAssociation,
+    interrupt: Callable[[], None] | None = None,
 ) -> None:
     """Preserve full stderr while observing one output showinfo instance.
 
     The caller supplies a single output showinfo. Other filter instances and
     duplicate frame lines cannot create notifications. Reader-thread cancellation
-    is handed back to the owner, while the pipe continues to be drained for cleanup.
+    is handed back to the owner AND interrupts its exact decoder's read/wait,
+    while the pipe continues to be drained for cleanup. Never request scope-wide
+    Stop: other children in the same media task are not owned by this operation.
     """
     instance = None
     try:
@@ -887,6 +890,11 @@ def _drain_frame_times(
                 association.timestamp(int(match["index"]), pts)
             except BaseException as error:
                 association.error = error
+                if interrupt is not None:
+                    try:
+                        interrupt()
+                    except OSError:
+                        pass  # Keep the original exception and continue draining.
     except (ValueError, OSError):  # same shutdown policy as the original _drain
         pass
 
@@ -936,7 +944,8 @@ def run_raw_frames(
                 context = copy_context()
                 drainer = threading.Thread(
                     target=context.run,
-                    args=(_drain_frame_times, stderr_text, drained, association), daemon=True,
+                    args=(_drain_frame_times, stderr_text, drained, association, process.kill),
+                    daemon=True,
                 )
             drainer.start()
 
