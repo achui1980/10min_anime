@@ -904,7 +904,7 @@ def test_real_preview_decoder_rejects_invalid_child_output_without_failing_pipel
     media_work.start(worker)
     qtbot.waitUntil(lambda: worker.preview.poll().warning is not None, timeout=3000)
     assert worker.preview.poll().image is None
-    assert "实际 PTS 关联失败" in worker.preview.poll().warning
+    assert "预览输出无效" in worker.preview.poll().warning
     assert_reaped(int(pid_file.read_text()))
     child = media_work.children[-1]
     assert child.stdout.closed and child.stderr.closed

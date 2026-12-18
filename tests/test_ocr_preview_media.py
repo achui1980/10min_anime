@@ -486,8 +486,10 @@ def test_full_preview_matches_changing_vfr_source_pixels_and_actual_time(media, 
             assert len(image.rgb) == 320 * 180 * 3
             start = index * 320 * 180 * 3
             assert image.rgb == baseline[start:start + 320 * 180 * 3]
-        with pytest.raises(ValueError, match="实际 PTS 关联失败"):
-            session._decode(OcrFrame(round, 1, .25))  # actual .4 is not .25
+        image = session._decode(OcrFrame(round, 1, .25))  # normal seek lands at .4
+        assert image.observed_pts == .25
+        assert image.frame.pts == pytest.approx(.4)
+        assert image.rgb == baseline[2 * 320 * 180 * 3:3 * 320 * 180 * 3]
     finally:
         session.close()
 

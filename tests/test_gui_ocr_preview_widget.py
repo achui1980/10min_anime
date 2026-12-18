@@ -50,6 +50,17 @@ def test_round_without_pixels_waits_without_inventing_time(qtbot):
     assert not view.time_label.text() and view.image is None
 
 
+def test_progress_time_and_seeked_preview_time_are_labeled_honestly(qtbot):
+    view = widget(qtbot)
+    value = snapshot(pts=.4)
+    value = replace(value, image=replace(value.image, observed_pts=.25))
+    view.render(value)
+    text = view.time_label.text()
+    assert "OCR 处理时间 00:00:00.250" in text
+    assert "预览画面时间 00:00:00.400" in text
+    assert view.image is not None
+
+
 @pytest.mark.parametrize("size,rect,crop_y,bottom_y", [
     ((400, 300), (0, 37.5, 400, 225), 212, 250),
     ((240, 300), (0, 82.5, 240, 135), 187, 210),

@@ -150,8 +150,11 @@ class OcrPreviewWidget(QWidget):
             source = pixels.frame.round
             label = _PASSES.get(source.pass_name, source.pass_name)
             last = snapshot.status != "recognizing" or source != snapshot.round
-            self.time_label.setText(f"{label} · {format_timestamp(pixels.frame.pts)}"
-                                    + (" · 最后画面" if last else ""))
+            observed = pixels.observed_pts if pixels.observed_pts is not None else pixels.frame.pts
+            time_text = f"{label} · OCR 处理时间 {format_timestamp(observed)}"
+            if observed != pixels.frame.pts:
+                time_text += f" · 预览画面时间 {format_timestamp(pixels.frame.pts)}"
+            self.time_label.setText(time_text + (" · 最后画面" if last else ""))
             legend = "绿色：字幕识别区域（不是 OCR 文字框）"
             if source.filter_bottom is not None:
                 legend += "；黄虚线：筛选下沿"

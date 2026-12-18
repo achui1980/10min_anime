@@ -236,11 +236,17 @@ def test_background_cancellation_is_not_a_preview_warning(round_fixture):
             session.close()
 
 
-def test_invalid_returned_frame_is_never_published(service, round_fixture):
+@pytest.mark.parametrize("identity", ["round", "index"])
+def test_invalid_returned_task_frame_identity_is_never_published(service, round_fixture, identity):
     from tenmin.gui.ocr_preview import PreviewImage
     session, decoder = service
     decoder.release.set()
-    session._decoder = lambda f: PreviewImage(replace(f, pts=f.pts + .1), 2, 1, b"abcdef")
+    def decode(frame):
+        invalid = (replace(frame, round=replace(frame.round, token="old-task"))
+                   if identity == "round" else replace(frame, index=99))
+        return PreviewImage(invalid, 2, 1, b"abcdef")
+
+    session._decoder = decode
     session.accept(round_fixture)
     session.accept(OcrFrame(round_fixture, 0, .4))
     wait_for(lambda: session.poll().warning is not None)
@@ -276,11 +282,15 @@ def test_service_error_only_warns_and_cleanup_still_completes(service, round_fix
     session.close()
 
 
-def test_publication_uses_decoder_actual_pts_within_precision_tolerance(service, round_fixture):
+def test_progress_preview_accepts_seek_difference_and_keeps_both_actual_times(
+    service, round_fixture,
+):
     from tenmin.gui.ocr_preview import PreviewImage
     session, _ = service
-    session._decoder = lambda f: PreviewImage(replace(f, pts=.40005), 2, 1, b"abcdef")
+    session._decoder = lambda f: PreviewImage(replace(f, pts=.9), 2, 1, b"abcdef")
     session.accept(round_fixture)
     session.accept(OcrFrame(round_fixture, 0, .4))
     wait_for(lambda: session.poll().image is not None)
-    assert session.poll().image.frame.pts == .40005
+    assert session.poll().image.frame.pts == .9
+    assert session.poll().image.observed_pts == .4
+    assert session.poll().warning is None

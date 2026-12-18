@@ -17,7 +17,7 @@ from tenmin.ocr_observation import OcrFrame, OcrPreviewWarning, OcrRound, OcrRou
 
 _INTERVAL = 0.5
 _DECODE_TIMEOUT = 2.0
-_PTS_TOLERANCE = 0.0001
+_SEEK_EPSILON = 0.0001  # seek/filter rounding only, never a preview acceptance tolerance
 _SHOWINFO = re.compile(r"\[Parsed_showinfo_\d+ @ [^\]]+\].*?n:\s*\d+\s+pts:\s*\S+\s+pts_time:(\S+)")
 
 
@@ -27,11 +27,13 @@ class PreviewImage:
     width: int
     height: int
     rgb: bytes
+    observed_pts: float | None = None
 
     def __post_init__(self) -> None:
         if (not 0 < self.width <= 640 or self.height <= 0
                 or len(self.rgb) != self.width * self.height * 3
-                or not math.isfinite(self.frame.pts)):
+                or not math.isfinite(self.frame.pts)
+                or (self.observed_pts is not None and not math.isfinite(self.observed_pts))):
             raise ValueError("无效的预览 RGB 尺寸、字节或时间")
         object.__setattr__(self, "rgb", memoryview(self.rgb).tobytes())
 
@@ -157,9 +159,9 @@ class OcrPreviewSession:
                 checkpoint()
                 try:
                     image = self._decoder(frame)
-                    if (image.frame.round != frame.round or image.frame.index != frame.index
-                            or abs(image.frame.pts - frame.pts) > _PTS_TOLERANCE):
+                    if image.frame.round != frame.round or image.frame.index != frame.index:
                         raise ValueError("预览图片与观察帧身份不一致")
+                    image = replace(image, observed_pts=frame.pts)
                 except Exception as error:
                     with self._guard:
                         if (not self._closed and self._active
@@ -194,12 +196,12 @@ class OcrPreviewSession:
         size = width * height * 3
         # copyts preserves decoded PTS; start_at_zero removes only the container
         # start offset, giving the same media-relative axis as Vision. Input seek
-        # is merely an optimization: neither it nor select proves association.
-        # Only the selected frame's actual showinfo is allowed to label the image.
-        filters = (f"select='gte(t,{frame.pts - _PTS_TOLERANCE:.9f})',trim=end_frame=1,"
+        # is merely an optimization. Normal seeks may land on another source frame:
+        # retain OCR processing time separately from the decoded preview's showinfo.
+        filters = (f"select='gte(t,{frame.pts - _SEEK_EPSILON:.9f})',trim=end_frame=1,"
                    f"scale={width}:{height},format=rgb24,showinfo")
         argv = [source.ffmpeg_path, "-nostdin", "-nostats", "-hide_banner", "-v", "info",
-                "-copyts", "-start_at_zero", "-ss", f"{max(0, frame.pts - _PTS_TOLERANCE):.9f}",
+                "-copyts", "-start_at_zero", "-ss", f"{max(0, frame.pts - _SEEK_EPSILON):.9f}",
                 "-i", str(source.video), "-map", "0:v:0", "-an", "-sn", "-vf", filters,
                 "-frames:v", "1", "-fps_mode", "passthrough", "-f", "rawvideo",
                 "-pix_fmt", "rgb24", "-"]
@@ -259,7 +261,7 @@ class OcrPreviewSession:
             if timed_out:
                 raise RuntimeError(f"预览解码超过 2 秒：\n{detail}")
             if (child.returncode != 0 or reader_errors or len(raw) != size or len(pts) != 1
-                    or not math.isfinite(pts[0]) or abs(pts[0] - frame.pts) > _PTS_TOLERANCE):
-                raise ValueError(f"预览解码/实际 PTS 关联失败（请求 {frame.pts}，实际 {pts}，"
+                    or not math.isfinite(pts[0])):
+                raise ValueError(f"预览输出无效（OCR 处理时间 {frame.pts}，画面时间 {pts}，"
                                  f"RGB {len(raw)}/{size}，退出 {child.returncode}）：\n{detail}")
-            return PreviewImage(replace(frame, pts=pts[0]), width, height, raw)
+            return PreviewImage(replace(frame, pts=pts[0]), width, height, raw, frame.pts)
