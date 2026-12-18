@@ -1,8 +1,10 @@
 """Main window for the Tenmin desktop GUI."""
 
+from dataclasses import replace
 from pathlib import Path
+from time import monotonic
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
@@ -26,6 +28,7 @@ from tenmin.gui.episode_dialog import EpisodeDialog
 from tenmin.gui.episode_service import EpisodeService
 from tenmin.gui.fluent import initialize_fluent
 from tenmin.gui.import_preview_worker import ImportPreviewWorker
+from tenmin.gui.ocr_preview import PreviewSnapshot
 from tenmin.gui.pipeline_controller import PipelineController
 from tenmin.gui.project_store import ProjectRecord, ProjectStore
 from tenmin.gui.project_wizard import ProjectWizard
@@ -54,6 +57,9 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1000, 700)
         self.controller = PipelineController(self)
         self.task_state = RunState()
+        self._preview_context: RunContext | None = None
+        self._preview_last_change = float("-inf")
+        self._preview_frozen = False
         self._record: ProjectRecord | None = None
         self._states: dict[tuple[Path, int], tuple[str, str]] = {}
         self.work_dir = Path(work_dir)
@@ -207,6 +213,10 @@ class MainWindow(QMainWindow):
         self.controller.failed.connect(self._failed)
         self.controller.rejected.connect(self.detail_error.setText)
         self.controller.stopped.connect(self._stopped)
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setInterval(500)
+        self.preview_timer.timeout.connect(self._poll_preview)
+        self.preview_timer.start()
         apply_workbench_theme(self)
         self.setTabOrder(self.production_panel.video_edit, self.production_panel.choose_button)
         self.setTabOrder(self.production_panel.choose_button, self.production_panel.episode_spin)
@@ -611,14 +621,45 @@ class MainWindow(QMainWindow):
 
     def _prepared(self, context: RunContext) -> None:
         self.task_state.begin(context)
+        self._preview_context = context
+        self._preview_last_change = float("-inf")
+        self._preview_frozen = False
+        self.task_status.preview_widget.reset()
         self.detail_error.clear()
         self.task_status.render(self.task_state)
+
+    def _poll_preview(self) -> None:
+        """Poll immutable task data; state updates never wait on media decoding."""
+        if self._preview_context is None or not self._owns_task():
+            return
+        view = self.task_status.preview_widget
+        snapshot = self.controller.preview_snapshot() or PreviewSnapshot()
+        phase = self.task_state.phase
+        terminal = phase in {"success", "warnings", "check_incomplete", "failed", "stopped"}
+        if self._preview_frozen or phase == "stopping":
+            snapshot = view.snapshot
+        elif snapshot.image is not view.snapshot.image:
+            now = monotonic()
+            if now - self._preview_last_change < .5:
+                snapshot = replace(snapshot, image=view.snapshot.image)
+            else:
+                self._preview_last_change = now
+        if phase == "stopping" or terminal:
+            status = phase if phase in {"stopping", "stopped", "failed"} else "completed"
+            snapshot = replace(snapshot, status=status)
+            self._preview_frozen = True
+        elif snapshot.round is None:
+            ingest = self.task_state.stages.get("ingest")
+            if ingest is None or ingest.status in {"completed", "reused"}:
+                snapshot = replace(snapshot, status="no_ocr")
+        view.render(snapshot)
 
     def _render_task_status(self) -> None:
         self.task_state.set_cleanup(
             self.controller.workers_pending and not self.controller.running
         )
         self.task_status.render(self.task_state)
+        self._poll_preview()
 
     def _stop_requested(self) -> None:
         if self._owns_task():

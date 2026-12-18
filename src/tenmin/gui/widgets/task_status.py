@@ -9,6 +9,7 @@ from qfluentwidgets import TransparentPushButton
 
 from tenmin.gui.run_state import STAGE_LABELS, RunState
 from tenmin.gui.theme import enable_action_focus
+from tenmin.gui.widgets.ocr_preview import OcrPreviewWidget
 
 STATUS_TEXT = {
     "pending": "尚未开始", "running": "进行中", "completed": "已完成",
@@ -53,6 +54,8 @@ class TaskStatusPanel(QWidget):
         self.operation_label.setProperty("textRole", "heading")
         self.operation_label.setAccessibleName("当前操作")
         layout.addWidget(self.operation_label)
+        self.preview_widget = OcrPreviewWidget(self)
+        layout.addWidget(self.preview_widget)
         record_title = QLabel("实时执行记录 · 最近 200 条", self)
         record_title.setProperty("textRole", "secondary")
         layout.addWidget(record_title)
@@ -60,6 +63,7 @@ class TaskStatusPanel(QWidget):
         self.live_text.setReadOnly(True)
         self.live_text.setAccessibleName("本次任务实时执行记录")
         self.live_text.setPlaceholderText("开始制作后在此记录执行事件。")
+        self.live_text.setMinimumHeight(120)
         layout.addWidget(self.live_text)
         self.stages_button = TransparentPushButton("展开阶段列表", self)
         enable_action_focus(self.stages_button)

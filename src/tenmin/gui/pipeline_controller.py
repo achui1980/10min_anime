@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject, QThreadPool, Signal
 
 from tenmin.cli import PIPELINE_ERRORS
 from tenmin.config import Settings, load_project
+from tenmin.gui.ocr_preview import PreviewSnapshot
 from tenmin.gui.pipeline_worker import PipelineTaskLock, PipelineWorker
 from tenmin.gui.run_state import RunContext
 from tenmin.pipeline import STAGES, resolve_stages, run_pipeline
@@ -60,6 +61,7 @@ class PipelineController(QObject):
         self._worker: PipelineWorker | None = None
         self._workers: set[PipelineWorker] = set()
         self._run_context: RunContext | None = None
+        self._preview_snapshot: PreviewSnapshot | None = None
         self.project_file: Path | None = None
         self.episode: int | None = None
         self.check_errors: list[Exception] = []
@@ -75,6 +77,12 @@ class PipelineController(QObject):
     @property
     def workers_pending(self) -> bool:
         return bool(self._workers)
+
+    def preview_snapshot(self) -> PreviewSnapshot | None:
+        """Current accepted task only; retain immutable data, not a released worker."""
+        if self._worker is not None:
+            return self._worker.preview.poll()
+        return self._preview_snapshot
 
     @contextmanager
     def reserve_submission(self):
@@ -155,6 +163,7 @@ class PipelineController(QObject):
             worker.signals.stopped.connect(self._stopped)
             worker.signals.finished.connect(lambda: self._worker_finished(worker))
             self._run_context = RunContext(Path(project_file), cfg.show, episode, expected)
+            self._preview_snapshot = None
             self.run_prepared.emit(self._run_context)
             # The lock is already held, but publish running only after preparation.
             self._owner = owner
@@ -188,6 +197,8 @@ class PipelineController(QObject):
             else:
                 _lock.release(self._owner)
             self._owner = None
+            if self._worker is not None:
+                self._preview_snapshot = self._worker.preview.poll()
             self._worker = None
             self.running_changed.emit(False)
 
