@@ -651,3 +651,263 @@ def test_delivered_background_media_does_not_suppress_async_sibling_stop(
         release.set()
     assert background_cleaned.is_set()
     assert_reaped(int(pid_file.read_text()))
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "stop"])
+def test_preview_exact_child_and_readers_finish_before_worker_terminal(
+    qtbot, tmp_path, monkeypatch, media_work, outcome,
+):
+    from tenmin.ocr_observation import OcrFrame, OcrRound, publish_ocr
+    executable, pid_file = media_work.child(tmp_path, output="os.write(2, b'x' * 200000)\n")
+    source = tmp_path / "source.mkv"
+    source.touch()
+    round = OcrRound("preview", source, "vision", 2, 1, 0, 1, None, executable)
+    finish = media_work.gate()
+    release_cleanup = media_work.gate()
+    cleaning = threading.Event()
+    threads = []
+    original_thread_init = threading.Thread.__init__
+    original_popen = ffmpeg.subprocess.Popen
+
+    def thread_init(handle, *args, **kwargs):
+        original_thread_init(handle, *args, **kwargs)
+        threads.append(handle)
+
+    def spawn(*args, **kwargs):
+        child = original_popen(*args, **kwargs)
+        original_wait = child.wait
+
+        def wait(*args, **kwargs):
+            result = original_wait(*args, **kwargs)
+            if (kwargs.get("timeout") is None
+                    and threading.current_thread().name == "tenmin-ocr-preview"):
+                cleaning.set()
+                assert release_cleanup.wait(3)
+            return result
+
+        monkeypatch.setattr(child, "wait", wait)
+        return child
+
+    monkeypatch.setattr(threading.Thread, "__init__", thread_init)
+    monkeypatch.setattr(ffmpeg.subprocess, "Popen", spawn)
+    lock = PipelineTaskLock()
+    assert lock.try_acquire("first")
+    provider_cleaned = threading.Event()
+
+    async def run(_reporter):
+        try:
+            publish_ocr(round)
+            publish_ocr(OcrFrame(round, 0, 0))
+            while not finish.is_set():
+                await asyncio.sleep(.01)
+            if outcome == "failure":
+                raise RuntimeError("pipeline failed independently")
+            return "success"
+        finally:
+            await asyncio.sleep(.01)
+            provider_cleaned.set()
+
+    worker = PipelineWorker(run)
+    events = []
+
+    def terminal(name, args):
+        if not provider_cleaned.is_set():
+            events.append((name, args))
+            return
+        assert provider_cleaned.is_set()
+        assert_reaped(int(pid_file.read_text()))
+        assert not any(t.is_alive() for t in threads if t.name.startswith("tenmin-preview")
+                       or t.name == "tenmin-ocr-preview")
+        events.append(name)
+
+    for name in ("stopped", "succeeded", "failed"):
+        getattr(worker.signals, name).connect(lambda *args, name=name: terminal(name, args))
+    worker.signals.finished.connect(lambda: lock.release("first"))
+    media_work.start(worker)
+    qtbot.waitUntil(lambda: bool(events) or (pid_file.exists() and bool(pid_file.read_text())),
+                    timeout=3000)
+    assert not events
+    if outcome == "stop":
+        start = time.monotonic()
+        worker.request_stop()
+        assert time.monotonic() - start < .2
+    else:
+        finish.set()
+    qtbot.waitUntil(cleaning.is_set, timeout=2500)
+    assert not lock.try_acquire("second")
+    assert not events
+    with qtbot.waitSignal(worker.signals.finished, timeout=2500):
+        release_cleanup.set()
+    assert events == [{"success": "succeeded", "failure": "failed", "stop": "stopped"}[outcome]]
+    assert lock.try_acquire("second")
+
+
+def test_preview_timeout_reaps_child_closes_pipes_and_warns_with_original_detail(
+    qtbot, tmp_path, media_work,
+):
+    from tenmin.ocr_observation import OcrFrame, OcrRound, publish_ocr
+    executable, pid_file = media_work.child(
+        tmp_path, output="os.write(2, b'original timeout detail\\n')\n",
+    )
+    source = tmp_path / "source.mkv"
+    source.touch()
+    round = OcrRound("timeout", source, "vision", 2, 1, 0, 1, None, executable)
+    finish = media_work.gate()
+
+    async def run(_reporter):
+        publish_ocr(round)
+        publish_ocr(OcrFrame(round, 0, 0))
+        while not finish.is_set():
+            await asyncio.sleep(.01)
+
+    worker = PipelineWorker(run)
+    media_work.start(worker)
+    qtbot.waitUntil(lambda: worker.preview.poll().warning is not None, timeout=3500)
+    snapshot = worker.preview.poll()
+    assert "2 秒" in snapshot.warning
+    assert "original timeout detail" in snapshot.warning
+    assert snapshot.image is None
+    assert_reaped(int(pid_file.read_text()))
+    child = media_work.children[-1]
+    assert child.stdout.closed and child.stderr.closed
+    assert not worker._media.cancelled.is_set()
+    with qtbot.waitSignal(worker.signals.finished, timeout=2500):
+        finish.set()
+
+
+def test_normal_preview_close_never_stops_same_scope_bystander(qtbot, tmp_path, media_work):
+    from tenmin.media_cancel import owned_popen
+    from tenmin.ocr_observation import OcrFrame, OcrRound, publish_ocr
+    preview_dir = tmp_path / "preview"
+    preview_dir.mkdir()
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    executable, pid_file = media_work.child(preview_dir)
+    other, other_pid = media_work.child(other_dir)
+    round = OcrRound("preview", tmp_path / "source.mkv", "vision", 2, 1,
+                     0, 1, None, executable)
+    ready = media_work.gate()
+    checked = threading.Event()
+
+    async def run(_reporter):
+        with owned_popen([other], stdin=ffmpeg.subprocess.DEVNULL) as bystander:
+            try:
+                publish_ocr(round)
+                publish_ocr(OcrFrame(round, 0, 0))
+                while not ready.is_set():
+                    await asyncio.sleep(.01)
+                worker.preview.close()
+                assert bystander.poll() is None
+                assert not worker._media.cancelled.is_set()
+                assert_reaped(int(pid_file.read_text()))
+                checked.set()
+            finally:
+                bystander.kill()
+                bystander.wait(timeout=2)
+
+    worker = PipelineWorker(run)
+    media_work.start(worker)
+    qtbot.waitUntil(lambda: all(p.exists() and bool(p.read_text()) for p in (pid_file, other_pid)),
+                    timeout=3000)
+    with qtbot.waitSignal(worker.signals.finished, timeout=2500):
+        ready.set()
+    assert checked.is_set()
+    assert_reaped(int(other_pid.read_text()))
+
+
+def test_controller_rejects_second_worker_until_exact_preview_cleanup_completes(
+    qtbot, tmp_path, monkeypatch, media_work,
+):
+    import tenmin.gui.pipeline_controller as module
+    from tenmin.ocr_observation import OcrFrame, OcrRound, publish_ocr
+
+    executable, pid_file = media_work.child(tmp_path)
+    project = tmp_path / "project.yaml"
+    project.write_text("slug: show\nshow: Show\nepisodes:\n  - number: 1\n    video: source.mkv\n")
+    round = OcrRound("preview", tmp_path / "source.mkv", "vision", 2, 1, 0, 1, None, executable)
+    release = media_work.gate()
+    cleaning = threading.Event()
+    original = ffmpeg.subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        child = original(*args, **kwargs)
+        original_wait = child.wait
+
+        def wait(*args, **kwargs):
+            result = original_wait(*args, **kwargs)
+            if (kwargs.get("timeout") is None
+                    and threading.current_thread().name == "tenmin-ocr-preview"):
+                cleaning.set()
+                assert release.wait(3)
+            return result
+
+        monkeypatch.setattr(child, "wait", wait)
+        return child
+
+    async def run(*_args, **_kwargs):
+        publish_ocr(round)
+        publish_ocr(OcrFrame(round, 0, 0))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ffmpeg.subprocess, "Popen", spawn)
+    monkeypatch.setattr(module, "run_pipeline", run)
+    one = module.PipelineController()
+    two = module.PipelineController()
+    stopped = []
+    one.stopped.connect(lambda: stopped.append(True))
+    assert media_work.start_controller(one, project, 1, ["ingest"], False)
+    qtbot.waitUntil(lambda: pid_file.exists() and bool(pid_file.read_text()), timeout=3000)
+    one.stop()
+    qtbot.waitUntil(cleaning.is_set, timeout=2500)
+    assert one.running and one.workers_pending and not stopped
+    assert not two.start_project_run(project, 1, ["ingest"], False)
+    with qtbot.waitSignal(one.worker_finished, timeout=2500):
+        release.set()
+    assert stopped == [True]
+    assert not one.running and not one.workers_pending
+    assert_reaped(int(pid_file.read_text()))
+    with two.reserve_submission() as reserved:
+        assert reserved
+
+
+@pytest.mark.parametrize("mode", ["missing_pts", "nonfinite_pts", "two_pts",
+                                  "short_rgb", "extra_rgb", "nonzero_exit"])
+def test_real_preview_decoder_rejects_invalid_child_output_without_failing_pipeline(
+    qtbot, tmp_path, media_work, mode,
+):
+    from tenmin.ocr_observation import OcrFrame, OcrRound, publish_ocr
+    pts = ("" if mode == "missing_pts" else
+           "[Parsed_showinfo_0 @ 0x1] n: 0 pts: 0 pts_time:"
+           + ("nan" if mode == "nonfinite_pts" else "0") + "\n")
+    if mode == "two_pts":
+        pts += "[Parsed_showinfo_0 @ 0x1] n: 1 pts: 1 pts_time:1\n"
+    size = {"short_rgb": 5, "extra_rgb": 2000000}.get(mode, 6)
+    executable, pid_file = media_work.child(
+        tmp_path, output=f"os.write(2, {pts.encode()!r})\n"
+        + f"os.write(1, b'x' * {size})\n"
+        + f"raise SystemExit({7 if mode == 'nonzero_exit' else 0})\n",
+    )
+    round = OcrRound("invalid", tmp_path / "source.mkv", "vision", 2, 1,
+                     0, 1, None, executable)
+    finish = media_work.gate()
+
+    async def run(_reporter):
+        publish_ocr(round)
+        publish_ocr(OcrFrame(round, 0, 0))
+        while not finish.is_set():
+            await asyncio.sleep(.01)
+        return "OCR still succeeds"
+
+    worker = PipelineWorker(run)
+    outcomes = []
+    worker.signals.succeeded.connect(outcomes.append)
+    media_work.start(worker)
+    qtbot.waitUntil(lambda: worker.preview.poll().warning is not None, timeout=3000)
+    assert worker.preview.poll().image is None
+    assert "实际 PTS 关联失败" in worker.preview.poll().warning
+    assert_reaped(int(pid_file.read_text()))
+    child = media_work.children[-1]
+    assert child.stdout.closed and child.stderr.closed
+    with qtbot.waitSignal(worker.signals.finished, timeout=2500):
+        finish.set()
+    assert outcomes == ["OCR still succeeds"]

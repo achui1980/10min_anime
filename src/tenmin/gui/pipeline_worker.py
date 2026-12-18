@@ -10,7 +10,10 @@ from typing import Any
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 
 from tenmin.media_cancel import MediaCancellation
+from tenmin.ocr_observation import observe_ocr
 from tenmin.progress import ProgressReporter
+
+from .ocr_preview import OcrPreviewSession
 
 
 class PipelineTaskLock:
@@ -81,6 +84,7 @@ class PipelineWorker(QRunnable):
         self._guard = threading.Lock()
         self._stop_requested = False
         self._media = MediaCancellation()
+        self.preview = OcrPreviewSession()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Future[Any] | None = None
 
@@ -89,6 +93,7 @@ class PipelineWorker(QRunnable):
             if self._stop_requested:
                 return
             self._stop_requested = True
+            self.preview.request_stop()
             self._media.request_stop()
             if self._loop is not None and self._task is not None:
                 self._loop.call_soon_threadsafe(self._media.cancel_task, self._task)
@@ -121,7 +126,11 @@ class PipelineWorker(QRunnable):
     def run(self) -> None:
         try:
             with self._media.activate():
-                result = asyncio.run(self._execute())
+                try:
+                    with observe_ocr(self.preview.accept):
+                        result = asyncio.run(self._execute())
+                finally:
+                    self.preview.close()
             self._media.check()
         except asyncio.CancelledError:
             self.signals.stopped.emit()

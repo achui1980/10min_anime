@@ -6,8 +6,10 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from contextvars import copy_context
+from itertools import pairwise
 from time import perf_counter
 
 import numpy as np
@@ -32,7 +34,7 @@ def media(tmp_path, monkeypatch, request):
         for child in children:
             if child.poll() is None:
                 child.kill()
-            child.wait()
+            child.wait(timeout=3)
             for stream in (child.stdin, child.stdout, child.stderr):
                 if stream is not None:
                     stream.close()
@@ -459,3 +461,98 @@ def test_late_pts_sink_error_wakes_only_current_child(
             assert outcomes == [error] and outcomes[0] is error
         else:
             assert len(outcomes) == 1 and "pts_time:1.37" in outcomes[0]
+
+
+@pytest.mark.parametrize("source", [0, 1])
+def test_full_preview_matches_changing_vfr_source_pixels_and_actual_time(media, source):
+    from tenmin.gui.ocr_preview import OcrPreviewSession
+    from tenmin.ocr_observation import OcrFrame, OcrRound
+    video = media[source]
+    # Independent all-frame RGB decode; no select, seek, preview helper or guessed PTS.
+    baseline = subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-i", str(video),
+        "-vf", "format=rgb24", "-fps_mode", "passthrough", "-frames:v", "8",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ], capture_output=True, check=True, timeout=3).stdout
+    assert len(baseline) == 8 * 320 * 180 * 3
+    round = OcrRound("preview", video, "vision", 320, 180, 130, 50, 162, "ffmpeg")
+    session = OcrPreviewSession()
+    try:
+        # Includes a rewind; container offset 5 must NOT be reported as source time.
+        for index, pts in [(6, 1.2), (2, .4), (5, .9), (0, 0)]:
+            image = session._decode(OcrFrame(round, index, pts))
+            assert image.frame.pts == pts
+            assert (image.width, image.height) == (320, 180)
+            assert len(image.rgb) == 320 * 180 * 3
+            start = index * 320 * 180 * 3
+            assert image.rgb == baseline[start:start + 320 * 180 * 3]
+        with pytest.raises(ValueError, match="实际 PTS 关联失败"):
+            session._decode(OcrFrame(round, 1, .25))  # actual .4 is not .25
+    finally:
+        session.close()
+
+
+def test_preview_scales_full_frame_to_bounded_rgb(media):
+    from tenmin.gui.ocr_preview import OcrPreviewSession
+    from tenmin.ocr_observation import OcrFrame, OcrRound
+    video = media[0].parent / "wide.mkv"
+    ffmpeg.run(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=2",
+                "-frames:v", "2", "-c:v", "ffv1", str(video)])
+    round = OcrRound("wide", video, "vision", 1280, 720, 500, 220, None, "ffmpeg")
+    session = OcrPreviewSession()
+    try:
+        image = session._decode(OcrFrame(round, 0, 0))
+        assert (image.width, image.height, len(image.rgb)) == (640, 360, 691200)
+        # Full frame is colored and spatially changing, not the 220px subtitle band.
+        rgb = np.frombuffer(image.rgb, dtype=np.uint8).reshape(360, 640, 3)
+        assert not np.array_equal(rgb[0], rgb[-1])
+        assert np.any(rgb[:, :, 0] != rgb[:, :, 1])
+    finally:
+        session.close()
+
+
+def test_synthetic_ocr_with_real_preview_preserves_result_and_records_cost(media, monkeypatch):
+    from tenmin.gui.ocr_preview import OcrPreviewSession
+    from tenmin.ocr_observation import observe_ocr
+    children = []
+    original = subprocess.Popen
+
+    def spawn(argv, **kwargs):
+        child = original(argv, **kwargs)  # media fixture already owns failure cleanup
+        if "-copyts" in argv:
+            children.append((time.monotonic(), child))
+        return child
+
+    def recognize(raw, **kwargs):
+        time.sleep(.08)  # synthetic native work; never loads Vision or an OCR model
+        return [ocr.TextBox("台词", .4, .4, .2, .2)]
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(ocr, "_recognize", recognize)
+    cfg = OcrConfig(sample_fps=100, min_frames=1)
+    start = perf_counter()
+    before = ocr.recognize_cues(media[1], ocr=cfg)
+    baseline_seconds = perf_counter() - start
+    assert children == []
+    session = OcrPreviewSession()
+    try:
+        start = perf_counter()
+        with observe_ocr(session.accept):
+            after = ocr.recognize_cues(media[1], ocr=cfg)
+        session.close()
+        preview_seconds = perf_counter() - start
+        assert before == after
+        snapshot = session.poll()
+        assert snapshot.image is not None and snapshot.status == "finished"
+        assert snapshot.image.frame.pts in (0, .1, .4, .5, .8, .9, 1.2, 1.3)
+        assert snapshot.warning is None
+        # A round may end with a newer decode in flight; close must reap it too.
+        assert all(child.poll() is not None and child.stdout.closed and child.stderr.closed
+                   for _, child in children)
+        assert any(child.poll() == 0 for _, child in children)
+        assert all(b[0] - a[0] >= .49 for a, b in pairwise(children))
+        print(f"Synthetic native-work fixture: baseline={baseline_seconds:.4f}s "
+              f"with-preview={preview_seconds:.4f}s preview-children={len(children)} "
+              f"last-PTS={snapshot.image.frame.pts} RGB={len(snapshot.image.rgb)}")
+    finally:
+        session.close()
