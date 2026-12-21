@@ -1140,22 +1140,29 @@ def test_clip_count_at_the_spec_ceiling_does_not_warn():
     assert run(make_script(rows)).warnings == []
 
 
-def test_too_many_holds_raises():
-    """全片留白数量是**唯一**升级成判错的创作约定：每处 hold 是 2–4 秒旁白静音，
-    超上限那一版实测写了 11 处 = 22–44 秒，占 240 秒预算的 1/6 到 1/5，而且 hold
-    时长还会从旁白字数预算里扣，直接挤掉解说内容。模型改一轮就能修。"""
-    s = make_script([[clip(10.0, 15.0)]])
+def test_too_many_holds_trims_to_cap_with_warning():
+    """全片有效留白超过 cfg.max_holds 时在 repair_script 里自动裁剪到上限并给 warning，
+    不再抛 ScriptValidationError 烧整集重试。"""
+    s = make_script([[clip(10.0, 30.0)]])
     over = DEFAULT_VALIDATE.max_holds + 1
     s.beats[0].audio.holds = [
-        Hold(at=1.0 + i, duration=2.0, quote="台词") for i in range(over)
+        Hold(at=1.0 + i, duration=2.0, quote=f"台词{i}") for i in range(over)
     ]
-    track = make_track(lines=[dline(1, 11, 12)])
-    with pytest.raises(ScriptValidationError) as exc:
-        run(s, track=track)
-    assert "留白" in str(exc.value)
-    # 落盘给 pipeline 用的那一版必须带着（一次真实调用可达 561 秒）。
-    assert exc.value.script is not None
-    assert len(exc.value.script.beats[0].audio.holds) == over
+    before = s.model_dump_json()
+    track = make_track(
+        lines=[dline(i + 1, 11.0 + i, 11.8 + i, f"台词{i}") for i in range(over)]
+    )
+
+    result = run(s, track=track)
+
+    assert [h.quote for h in result.script.beats[0].audio.holds] == [
+        f"台词{i}" for i in range(DEFAULT_VALIDATE.max_holds)
+    ]
+    trim_warnings = [w for w in result.warnings if f"超过上限 {DEFAULT_VALIDATE.max_holds}" in w]
+    assert len(trim_warnings) == 1, result.warnings
+    assert s.beats[0].label in trim_warnings[0]
+    assert f"台词{DEFAULT_VALIDATE.max_holds}" in trim_warnings[0]
+    assert s.model_dump_json() == before
 
 
 def test_nine_unlocatable_holds_are_discarded_before_enforcing_limit():
@@ -1169,24 +1176,45 @@ def test_nine_unlocatable_holds_are_discarded_before_enforcing_limit():
 
     assert repaired.beats[0].audio.holds == []
     assert len([w for w in warnings if "已撤销" in w]) == DEFAULT_VALIDATE.max_holds + 1
+    assert [w for w in warnings if "超过上限" in w] == []
     assert s.model_dump_json() == before
 
 
+def test_unlocatable_and_unsafe_holds_do_not_consume_max_holds_slots():
+    s = make_script([[clip(10, 30)], [clip(40, 60)]])
+    track = make_track(
+        lines=[
+            dline(1, 11, 12, "第一句"),
+            dline(2, 41, 42, "第二句"),
+            dline(3, 90, 92, "隔太远"),
+        ]
+    )
+    s.beats[0].audio.holds = [hold("第一句") for _ in range(4)] + [hold("不存在")]
+    s.beats[1].audio.holds = [hold("第二句") for _ in range(4)] + [hold("隔太远")]
+
+    repaired, warnings = repair_script(s, {2: track}, {2: make_report()})
+
+    assert sum(len(b.audio.holds) for b in repaired.beats) == DEFAULT_VALIDATE.max_holds
+    assert len([w for w in warnings if "已撤销" in w]) == 2
+    assert [w for w in warnings if "超过上限" in w] == []
+
+
 def test_hold_limit_counts_survivors_across_beats():
-    s = make_script([[clip(10, 15)], [clip(20, 25)]])
-    track = make_track(lines=[dline(1, 11, 12, "第一句"), dline(2, 21, 22, "第二句")])
+    s = make_script([[clip(10, 30)], [clip(40, 60)]])
+    track = make_track(lines=[dline(1, 11, 12, "第一句"), dline(2, 41, 42, "第二句")])
     s.beats[0].audio.holds = [hold("第一句") for _ in range(5)]
     s.beats[1].audio.holds = [hold("第二句") for _ in range(4)] + [hold("不存在")]
 
-    with pytest.raises(ScriptValidationError) as exc:
-        repair_script(s, {2: track}, {2: make_report()})
+    repaired, warnings = repair_script(s, {2: track}, {2: make_report()})
 
-    assert sum(len(b.audio.holds) for b in exc.value.script.beats) == 9
-    assert all(h.quote != "不存在" for b in exc.value.script.beats for h in b.audio.holds)
+    assert sum(len(b.audio.holds) for b in repaired.beats) == DEFAULT_VALIDATE.max_holds
+    assert all(h.quote != "不存在" for b in repaired.beats for h in b.audio.holds)
+    assert len([w for w in warnings if "已撤销" in w]) == 1
+    assert len([w for w in warnings if f"超过上限 {DEFAULT_VALIDATE.max_holds}" in w]) == 1
 
 
 def test_holds_at_the_cap_do_not_raise():
-    """边界：恰好 max_holds 处不判错。上限取 8 而不是提示词原来写的 6，是因为
+    """边界：恰好 max_holds 处不裁剪也不报警。上限取 8 而不是提示词原来写的 6，是因为
     tests/snapshots/saijo_e02.script.json（当质量基准用的样本）本身有 8 处 ——
     按 6 判错第一个被拦的就是自家黄金快照。提示词已同步改成 3–8。"""
     s = make_script([[clip(10.0, 15.0)]])
@@ -1200,16 +1228,220 @@ def test_holds_at_the_cap_do_not_raise():
         cfg=ValidateConfig(retry_stretch_max=100.0),
     )
     assert len(result.script.beats[0].audio.holds) == DEFAULT_VALIDATE.max_holds
+    assert [w for w in result.warnings if "超过上限" in w] == []
 
 
 def test_hold_count_is_summed_across_beats():
     """判据是**全片**留白数，不是单节点。提示词写的是「全集给 3–8 处」。"""
-    s = make_script([[clip(10.0, 15.0)], [clip(100.0, 105.0)]])
+    s = make_script([[clip(10.0, 30.0)], [clip(100.0, 120.0)]])
     s.beats[0].audio.holds = [hold("第一句") for _ in range(5)]
     s.beats[1].audio.holds = [hold("第二句") for _ in range(5)]
     track = make_track(lines=[dline(1, 11, 12, "第一句"), dline(2, 101, 102, "第二句")])
-    with pytest.raises(ScriptValidationError):
-        run(s, track=track)
+
+    result = run(s, track=track)
+
+    assert sum(len(b.audio.holds) for b in result.script.beats) == DEFAULT_VALIDATE.max_holds
+    # 节点1 是 hook，节点2 是 climax：同属多留白节点时先裁非 climax 节点。
+    assert len(result.script.beats[0].audio.holds) == 3
+    assert len(result.script.beats[1].audio.holds) == 5
+    assert len([w for w in result.warnings if f"超过上限 {DEFAULT_VALIDATE.max_holds}" in w]) == 2
+
+
+def test_trim_priority_multi_hold_beats_before_single_hold_beats():
+    """先让所有有留白的节点至少保住 1 处（即使多留白的是 climax），不够才动单留白节点。"""
+    s = make_script(
+        [[clip(10, 30)], [clip(40, 60)], [clip(70, 90)], [clip(100, 120)], [clip(130, 150)]]
+    )
+    track = make_track(
+        lines=[
+            dline(1, 11, 12, "钩子句"),
+            dline(2, 41, 42, "高潮一"),
+            dline(3, 43, 44, "高潮二"),
+            dline(4, 45, 46, "高潮三"),
+            dline(5, 71, 72, "发展句"),
+            dline(6, 101, 102, "转折句"),
+        ]
+    )
+    s.beats[0].audio.holds = [hold("钩子句")]
+    s.beats[1].audio.holds = [hold("高潮一"), hold("高潮二"), hold("高潮三")]
+    s.beats[2].audio.holds = [hold("发展句")]
+    s.beats[3].audio.holds = [hold("转折句")]
+
+    repaired, warnings = repair_script(
+        s,
+        {2: track},
+        {2: make_report()},
+        cfg=ValidateConfig(max_holds=4, retry_stretch_max=100.0),
+    )
+
+    assert [[h.quote for h in b.audio.holds] for b in repaired.beats[:4]] == [
+        ["钩子句"],
+        ["高潮一"],
+        ["发展句"],
+        ["转折句"],
+    ]
+    trim_warnings = [w for w in warnings if "超过上限 4" in w]
+    assert len(trim_warnings) == 2
+    assert "高潮三" in trim_warnings[0]
+    assert "高潮二" in trim_warnings[1]
+
+
+def test_trim_priority_protects_climax_within_same_multiplicity_tier():
+    """同一档（多留白档或单留白档）内，先裁非 climax 节点，保护 climax 节点。"""
+    s = make_script([[clip(10, 30)], [clip(40, 60)], [clip(70, 90)]])
+    track = make_track(
+        lines=[
+            dline(1, 11, 12, "钩子一"),
+            dline(2, 13, 14, "钩子二"),
+            dline(3, 41, 42, "高潮一"),
+            dline(4, 43, 44, "高潮二"),
+            dline(5, 45, 46, "高潮三"),
+            dline(6, 71, 72, "推进一"),
+        ]
+    )
+    # 多留白档：climax 有 3 处、hook 只有 2 处，仍然先裁非 climax 的 hook。
+    s.beats[0].audio.holds = [hold("钩子一"), hold("钩子二")]
+    s.beats[1].audio.holds = [hold("高潮一"), hold("高潮二"), hold("高潮三")]
+    s.beats[2].audio.holds = [hold("推进一")]
+
+    multi_repaired, _ = repair_script(
+        s,
+        {2: track},
+        {2: make_report()},
+        cfg=ValidateConfig(max_holds=5, retry_stretch_max=100.0),
+    )
+    assert [[h.quote for h in b.audio.holds] for b in multi_repaired.beats[:3]] == [
+        ["钩子一"],
+        ["高潮一", "高潮二", "高潮三"],
+        ["推进一"],
+    ]
+
+    # 单留白档：全部退到 1 处后继续裁到 1 处，只剩 climax 保住唯一留白。
+    single_repaired, _ = repair_script(
+        s,
+        {2: track},
+        {2: make_report()},
+        cfg=ValidateConfig(max_holds=1, retry_stretch_max=100.0),
+    )
+    assert [[h.quote for h in b.audio.holds] for b in single_repaired.beats[:3]] == [
+        [],
+        ["高潮一"],
+        [],
+    ]
+
+
+def test_trim_priority_higher_count_then_later_beat_and_trailing_hold_on_ties():
+    """同档同非 climax 平手时：当前留白数多的先裁，再按靠后的节点先裁，节点内总是裁末尾留白。"""
+    s = make_script(
+        [[clip(10, 30)], [clip(40, 60)], [clip(70, 90)], [clip(100, 120)], [clip(130, 150)]]
+    )
+    track = make_track(
+        lines=[
+            dline(1, 11, 12, "零A"),
+            dline(2, 13, 14, "零B"),
+            dline(3, 15, 16, "零C"),
+            dline(4, 41, 42, "高潮A"),
+            dline(5, 71, 72, "二A"),
+            dline(6, 73, 74, "二B"),
+            dline(7, 101, 102, "三A"),
+            dline(8, 103, 104, "三B"),
+        ]
+    )
+    s.beats[0].audio.holds = [hold("零A"), hold("零B"), hold("零C")]
+    s.beats[1].audio.holds = [hold("高潮A")]
+    s.beats[2].audio.holds = [hold("二A"), hold("二B")]
+    s.beats[3].audio.holds = [hold("三A"), hold("三B")]
+
+    repaired, warnings = repair_script(
+        s,
+        {2: track},
+        {2: make_report()},
+        cfg=ValidateConfig(max_holds=4, retry_stretch_max=100.0),
+    )
+
+    assert [[h.quote for h in b.audio.holds] for b in repaired.beats[:4]] == [
+        ["零A"],
+        ["高潮A"],
+        ["二A"],
+        ["三A"],
+    ]
+    trim_warnings = [w for w in warnings if "超过上限 4" in w]
+    expected_trimmed = ("零C", "三B", "二B", "零B")
+    assert len(trim_warnings) == len(expected_trimmed)
+    for quote, message in zip(expected_trimmed, trim_warnings, strict=True):
+        assert quote in message
+
+
+def test_trimmed_hold_does_not_leave_clip_extension_or_warning_or_silent_flag():
+    """被 max_holds 裁掉的留白不得留下为它延长的 clip、延长 warning 或被拉出来的静音标记；
+    同节点保留下来的前置留白延长与无效留白撤销 warning 仍照常保留。"""
+    s = make_script([[clip(10, 30)], [clip(40, 60)], [clip(70, 80)], [clip(100, 110)]])
+    track = make_track(
+        lines=[
+            dline(1, 41, 42, "高潮句"),
+            dline(2, 81, 82, "保留延长"),
+            dline(3, 83, 84, "被裁延长"),
+            dline(4, 111, 113, "独苗被裁"),
+        ]
+    )
+    report = make_report(gaps=[(83, 84), (111, 113)])
+    s.beats[1].audio.holds = [hold("高潮句")]
+    s.beats[2].audio.holds = [hold("无出处"), hold("保留延长"), hold("被裁延长")]
+    s.beats[3].audio.holds = [hold("独苗被裁")]
+
+    repaired, warnings = repair_script(
+        s,
+        {2: track},
+        {2: report},
+        cfg=ValidateConfig(max_holds=2, retry_stretch_max=100.0),
+    )
+
+    # 裁剪顺序：先裁节点3 的多留白末尾「被裁延长」，再裁非 climax 单留白靠后的节点4「独苗被裁」。
+    assert [[h.quote for h in b.audio.holds] for b in repaired.beats[:4]] == [
+        [],
+        ["高潮句"],
+        ["保留延长"],
+        [],
+    ]
+    # 节点3 只延长到「保留延长」所需的 82s，不能留着「被裁延长」的 84s；节点4 完全恢复 110s。
+    assert repaired.beats[2].clips[0].end == pytest.approx(82.0)
+    assert repaired.beats[2].clips[0].is_silent_highlight is False
+    assert repaired.beats[3].clips[0].end == pytest.approx(110.0)
+    assert repaired.beats[3].clips[0].is_silent_highlight is False
+    assert any("无出处" in w and "已撤销" in w for w in warnings)
+    assert any("保留延长" in w and "延长镜头至 82.00s" in w for w in warnings)
+    assert not any("被裁延长" in w and "延长镜头至" in w for w in warnings)
+    assert not any("独苗被裁" in w and "延长镜头至" in w for w in warnings)
+
+
+def test_trimming_runs_before_overstretched_check_and_check_script_stays_pure():
+    """裁剪必须在 retry_stretch_max 检查之前生效，且 check_script 面对超限留白仍保持纯读。"""
+    s = make_script([[clip(10.0, 15.0)]])
+    s.beats[0].narration = "旁" * 27  # 6.0 秒旁白 / 5.0 秒画面 = 1.2 倍（未加留白时不超 1.5）
+    # 节点1 放 2 处 2 秒留白（共 +4 秒 → 10/5 = 2.0 倍 > 1.5），节点2（climax）放 1 处留白；
+    # max_holds=1 会把节点1 的两处留白全裁掉，裁剪后节点1 回到 1.2 倍，不应误报拉伸变形。
+    s.beats[0].audio.holds = [
+        Hold(at=1.0, duration=2.0, quote="第一句"),
+        Hold(at=3.0, duration=2.0, quote="第二句"),
+    ]
+    s.beats[1].audio.holds = [Hold(at=1.0, duration=2.0, quote="高潮句")]
+    s.beats[1].clips = [clip(100.0, 120.0)]
+    track = make_track(
+        lines=[
+            dline(1, 11.0, 12.0, "第一句"),
+            dline(2, 13.0, 14.0, "第二句"),
+            dline(3, 101.0, 102.0, "高潮句"),
+        ]
+    )
+    before = s.model_dump_json()
+
+    _ = check_script(
+        s, {2: track}, {2: make_report()}, cfg=ValidateConfig(max_holds=1)
+    )
+    assert s.model_dump_json() == before
+
+    result = run(s, track=track, cfg=ValidateConfig(max_holds=1))
+    assert [len(b.audio.holds) for b in result.script.beats[:2]] == [0, 1]
 
 
 # --- B2：narration 非空 ---

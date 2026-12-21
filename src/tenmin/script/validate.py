@@ -20,7 +20,15 @@ from collections.abc import Iterable
 from pydantic import BaseModel
 
 from tenmin.config import DEFAULT_VALIDATE, ValidateConfig
-from tenmin.models import Beat, Clip, DialogueLine, DialogueTrack, Script, SignalReport
+from tenmin.models import (
+    Beat,
+    Clip,
+    DialogueLine,
+    DialogueTrack,
+    Hold,
+    Script,
+    SignalReport,
+)
 
 # import 方向说明：script/ → render/ 这个方向本来就有（render/timeline.py 反过来
 # import script/budget.py），而 render/timeline.py 只依赖 render/chunks.py 与
@@ -294,17 +302,26 @@ def _check_hold_quotes(beat: Beat, tracks: dict[int, DialogueTrack]) -> list[str
     return warnings
 
 
-def _repair_holds(beat: Beat, tracks: dict[int, DialogueTrack], cfg: ValidateConfig) -> list[str]:
-    """只延长本节点已存在的同集镜头，无法安全覆盖的留白撤销。"""
-    warnings: list[str] = []
-    kept = []
+def _repair_holds(
+    beat: Beat, tracks: dict[int, DialogueTrack], cfg: ValidateConfig
+) -> list[tuple[Hold | None, str]]:
+    """只延长本节点已存在的同集镜头，无法安全覆盖的留白撤销。
+
+    返回 `(hold_or_none, warning)`：`None` 表示已撤销留白的告警，非 `None` 表示为该保留
+    留白延长镜头的告警。
+    """
+    events: list[tuple[Hold | None, str]] = []
+    kept: list[Hold] = []
     episodes = list(dict.fromkeys(c.episode for c in beat.clips))
     for item in beat.audio.holds:
         located = locate_hold_line(tracks, episodes, item.quote)
         if located is None:
-            warnings.append(
-                f"{beat.label}：留白「{item.quote}」"
-                f"{_hold_location_failure(tracks, episodes, item.quote)}，已撤销"
+            events.append(
+                (
+                    None,
+                    f"{beat.label}：留白「{item.quote}」"
+                    f"{_hold_location_failure(tracks, episodes, item.quote)}，已撤销",
+                )
             )
             continue
         episode, line = located
@@ -336,17 +353,51 @@ def _repair_holds(beat: Beat, tracks: dict[int, DialogueTrack], cfg: ValidateCon
                 continue
             candidates.append((end - current.end, index, candidate))
         if not candidates:
-            warnings.append(
-                f"{beat.label}：留白「{item.quote}」无法安全修复"
-                f"（{'；'.join(dict.fromkeys(failures)) or '没有同集邻近镜头'}），已撤销"
+            events.append(
+                (
+                    None,
+                    f"{beat.label}：留白「{item.quote}」无法安全修复"
+                    f"（{'；'.join(dict.fromkeys(failures)) or '没有同集邻近镜头'}），已撤销",
+                )
             )
             continue
         _, index, proposed = min(candidates, key=lambda x: (x[0], x[1]))
         beat.clips[index] = proposed
         kept.append(item)
-        warnings.append(f"{beat.label}：为留白「{item.quote}」延长镜头至 {proposed.end:.2f}s")
+        events.append(
+            (item, f"{beat.label}：为留白「{item.quote}」延长镜头至 {proposed.end:.2f}s")
+        )
     beat.audio.holds = kept
-    return warnings
+    return events
+
+
+def _trim_excess_holds(beats: list[Beat], max_holds: int) -> tuple[set[int], list[str]]:
+    """有效留白总数超过 max_holds 时逐条裁到上限，返回被裁过的节点下标集合与告警。"""
+    initial_holds = sum(len(beat.audio.holds) for beat in beats)
+    if initial_holds <= max_holds:
+        return set(), []
+    trimmed_beats: set[int] = set()
+    warnings: list[str] = []
+    for _ in range(initial_holds - max_holds):
+        eligible = [(idx, beat) for idx, beat in enumerate(beats) if beat.audio.holds]
+        if not eligible:
+            break
+        beat_idx, target = max(
+            eligible,
+            key=lambda pair: (
+                len(pair[1].audio.holds) > 1,
+                pair[1].role != "climax",
+                len(pair[1].audio.holds),
+                pair[0],
+            ),
+        )
+        removed = target.audio.holds.pop()
+        trimmed_beats.add(beat_idx)
+        warnings.append(
+            f"{target.label}：全片留白 {initial_holds} 处超过上限 {max_holds}，"
+            f"已裁剪留白「{removed.quote}」"
+        )
+    return trimmed_beats, warnings
 
 
 def _check_anchor_coverage(beat: Beat, indexes: dict[int, AnchorIndex]) -> list[str]:
@@ -502,13 +553,13 @@ def _check_structure(script: Script, cfg: ValidateConfig) -> list[str]:
 
     后来补的三条（节点数低于 SPEC_MIN_BEATS、零个 climax、单节点 clip 数超过
     SPEC_MAX_CLIPS_PER_BEAT）同样只给 warning，而且是**刻意**的：
-    - 零个 climax：`beat.role == "climax"` 在 src/ 里没有任何消费者（全项目只有本文件
-      读 role，且只用 hook/outro 豁免 _check_timeline_order），判错等于为一个不影响
-      输出的字段烧一次调用并赌上整集掉件；
+    - 零个 climax：`beat.role == "climax"` 在渲染链里没有消费者（全项目只有本模块用
+      hook/outro 豁免 _check_timeline_order、并在留白超限时优先保留 climax 留白），
+      判错等于为一个不影响成片的字段烧一次调用并赌上整集掉件；
     - 节点数偏少：见 ValidateConfig.min_beats 的注释（「结构完整、能出片」）；
     - 单节点 clip 偏多：每个 clip 被 ratio 摊得更短、切点变多，是量变不是质变。
-    唯一升级成判错的是「全片留白数量超过 cfg.max_holds」，它在 repair_script 里，
-    理由见 ValidateConfig.max_holds 的注释。
+    「全片留白数量超过 cfg.max_holds」也在 repair_script 里对存活的有效留白做确定性裁剪并
+    记录 warning，不再为超限留白烧整集重试。
     """
     beats = script.beats
     if not beats:
@@ -665,12 +716,18 @@ def repair_script(
     # 二十来个 clip 会刷出二十条一模一样的 warning，反而把别的信息挤掉。
     reported_missing: set[int] = set()
 
+    pre_hold_clips: list[list[Clip]] = []
+    beat_warnings: list[tuple[list[str], list[tuple[Hold | None, str]]]] = []
+
     for beat in repaired.beats:
+        clip_warnings: list[str] = []
         kept: list[Clip] = []
         for clip in beat.clips:
             track = tracks.get(clip.episode)
             if track is None:
-                warnings.append(f"{beat.label}：clip 引用了不存在的集数 {clip.episode}，丢弃")
+                clip_warnings.append(
+                    f"{beat.label}：clip 引用了不存在的集数 {clip.episode}，丢弃"
+                )
                 continue
 
             anchor_warnings = _apply_anchor(
@@ -678,10 +735,10 @@ def repair_script(
             )
             reason = _reject_reason(clip, track, cfg)
             if reason is not None:
-                warnings.extend(anchor_warnings)
-                warnings.append(f"{beat.label}：{reason}")
+                clip_warnings.extend(anchor_warnings)
+                clip_warnings.append(f"{beat.label}：{reason}")
                 continue
-            warnings.extend(anchor_warnings)
+            clip_warnings.extend(anchor_warnings)
 
             report = reports.get(clip.episode)
             if report is None and clip.episode not in reported_missing:
@@ -690,7 +747,7 @@ def repair_script(
                 # 一点痕迹都不留。而 single.py 只往 reports 里放**本集**一份，
                 # 跨集 clip 必然走进这个分支，静音标记就这么静默丢了。
                 reported_missing.add(clip.episode)
-                warnings.append(
+                clip_warnings.append(
                     f"缺第 {clip.episode} 集的静音间隙信号（02_signals），"
                     f"这一集的 clip 一律不会被标成静音高光；"
                     f"跨集引用请先把那一集也跑过 signals 阶段"
@@ -715,7 +772,33 @@ def repair_script(
                 script=repaired,
             )
         beat.clips = kept
-        warnings.extend(_repair_holds(beat, tracks, cfg))
+        pre_hold_clips.append([c.model_copy(deep=True) for c in kept])
+        hold_events = _repair_holds(beat, tracks, cfg)
+        beat_warnings.append((clip_warnings, hold_events))
+
+    # 按修复后的有效留白计数：无出处或无法安全覆盖的留白已先撤销，不占 max_holds 名额。
+    # 超出上限的部分按确定性优先级裁剪，并在重算静音高光与拉伸比例之前还原仅服务于
+    # 被裁留白的镜头延长。
+    trimmed_beats, trim_warnings = _trim_excess_holds(repaired.beats, cfg.max_holds)
+    for beat_idx, beat in enumerate(repaired.beats):
+        clip_warnings, hold_events = beat_warnings[beat_idx]
+        warnings.extend(clip_warnings)
+        if beat_idx in trimmed_beats:
+            beat.clips = pre_hold_clips[beat_idx]
+            rebuilt_events = _repair_holds(beat, tracks, cfg)
+            rebuilt_by_id = {
+                id(h): msg for h, msg in rebuilt_events if h is not None
+            }
+            for h, msg in hold_events:
+                if h is None:
+                    warnings.append(msg)
+                elif id(h) in rebuilt_by_id:
+                    warnings.append(rebuilt_by_id[id(h)])
+        else:
+            warnings.extend(msg for _, msg in hold_events)
+    warnings.extend(trim_warnings)
+
+    for beat in repaired.beats:
         for clip in beat.clips:
             report = reports.get(clip.episode)
             gaps = report.silent_gaps if report else []
@@ -724,16 +807,6 @@ def repair_script(
                 >= SILENT_OVERLAP_SECONDS
                 for gap in gaps
             )
-
-    # 按修复后的留白计数：不能让已经撤销的无出处留白触发整篇重试。
-    # 放在 repair 而非纯读的 check_script，保留有效留白超限时的硬失败语义。
-    holds = sum(len(beat.audio.holds) for beat in repaired.beats)
-    if holds > cfg.max_holds:
-        raise ScriptValidationError(
-            f"全片留白 {holds} 处，超过上限 {cfg.max_holds}（提示词要求 3–8 处）："
-            f"每处 2–4 秒旁白静音，还要从旁白字数预算里扣，重试",
-            script=repaired,
-        )
 
     overstretched: list[str] = []
     for beat in repaired.beats:
