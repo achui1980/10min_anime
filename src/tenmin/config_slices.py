@@ -111,6 +111,7 @@ EXCLUDED: frozenset[str] = frozenset(
         "credits.op_reference",
         "credits.ed_reference",
         "credits.op_length",
+        "credits.auto_detect",
         "llm.timeout_seconds",
         "llm.read_timeout_seconds",
         "llm.total_timeout_seconds",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import math
 import re
 import shlex
@@ -244,6 +245,49 @@ def _probe_field(
             f"{tail(completed.stderr)}"
         )
     return completed.stdout.strip()
+
+
+def probe_chapters_json(
+    path: Path,
+    *,
+    ffprobe: str = FFPROBE,
+) -> list[dict[str, object]]:
+    """用 ffprobe 读取容器内嵌章节列表（JSON），失败抛 FFmpegError。"""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到媒体文件 {path}（读不了章节信息）")
+    _require_binary(ffprobe)
+    args = [ffprobe, "-v", "error", "-print_format", "json", "-show_chapters", str(path)]
+    try:
+        completed = capture_run(
+            args,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=PROBE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise FFmpegError(
+            f"ffprobe 读 {path} 的章节信息超时（超过 {PROBE_TIMEOUT_SECONDS} 秒）：\n"
+            f"{shlex.join(args)}\n\n"
+            f"{tail(_decode(error.stderr))}"
+        ) from error
+    if completed.returncode != 0:
+        raise FFmpegError(
+            f"ffprobe 读不出 {path} 的章节信息，退出码 {completed.returncode}：\n"
+            f"{tail(completed.stderr)}"
+        )
+    try:
+        parsed = json.loads(completed.stdout or "{}")
+    except json.JSONDecodeError as error:
+        raise FFmpegError(f"ffprobe 章节 JSON 解析失败：{error}") from error
+    if not isinstance(parsed, dict):
+        return []
+    raw_chapters = parsed.get("chapters")
+    if not isinstance(raw_chapters, list):
+        return []
+    return [item for item in raw_chapters if isinstance(item, dict)]
 
 
 def probe_duration(path: Path, *, ffprobe: str = FFPROBE) -> float:

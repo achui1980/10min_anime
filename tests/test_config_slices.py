@@ -426,3 +426,16 @@ def test_registering_another_episode_leaves_this_episodes_slices_alone(tmp_path)
     after = {p.name: p.read_bytes() for p in (tmp_path / ".config").iterdir()}
     assert {name: after[name] for name in before} == before
     assert "E11.ingest.json" in after
+
+
+def test_credits_auto_detect_is_excluded_from_stage_slices(tmp_path: Path):
+    from tenmin.config import CreditsConfig
+
+    base = _cfg(tmp_path)
+    toggled = base.model_copy(update={"credits": CreditsConfig(auto_detect=False)})
+    assert "credits.auto_detect" in EXCLUDED
+    assert slice_payload(base, "ingest", base.episodes[0]) == slice_payload(
+        toggled, "ingest", toggled.episodes[0]
+    )
+    assert _payloads(base) == _payloads(toggled)
+

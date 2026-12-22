@@ -1038,3 +1038,18 @@ def test_settings_still_ignores_unrelated_env_vars(monkeypatch):
     """.env 里常年住着别的程序的变量，Settings 不许跟着变严。"""
     monkeypatch.setenv("TENMIN_SOMETHING_ELSE", "x")
     Settings()
+
+
+def test_credits_auto_detect_defaults_true_and_accepts_bool(tmp_path: Path):
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text("show: 测试番\nslug: test\n", encoding="utf-8")
+    cfg = load_project(yaml_path)
+    assert cfg.credits.auto_detect is True
+
+    yaml_path.write_text(
+        "show: 测试番\nslug: test\ncredits:\n  auto_detect: false\n",
+        encoding="utf-8",
+    )
+    cfg_off = load_project(yaml_path)
+    assert cfg_off.credits.auto_detect is False
+
