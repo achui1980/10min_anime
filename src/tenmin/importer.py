@@ -909,7 +909,18 @@ def _auto_detect_sides(
             fp_sources.append((ep.number, None, None))
             continue
         vpath = cfg.video_path(ep)
-        ep_dur = _source_duration(cfg, ep) if vpath.is_file() else None
+        if not vpath.is_file():
+            ep_dur = None
+        elif (
+            cached := audio_themes.load_cached_fingerprint(
+                audio_themes.fingerprint_cache_path(cfg.root, ep.number),
+                expected_episode=ep.number,
+                video=vpath,
+            )
+        ) is not None:
+            ep_dur = cached.duration
+        else:
+            ep_dur = _source_duration(cfg, ep)
         fp_sources.append((ep.number, vpath, ep_dur))
     for number, _, _ in candidates:
         if number not in cand_durations:

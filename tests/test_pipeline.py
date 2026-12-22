@@ -4683,7 +4683,7 @@ def test_auto_match_credits_confirmed_single_side_writes_finale_and_chapter_spec
 
 
 def test_auto_match_credits_unconfirmed_single_side_writes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     from tenmin.ingest import audio_themes
     from tenmin.pipeline import auto_match_credits
@@ -4724,6 +4724,8 @@ def test_auto_match_credits_unconfirmed_single_side_writes_nothing(
     assert (tmp_path / "meta" / "audio-themes" / "E02.json").is_file()
     assert all(ep.op_range is None and ep.ed_range is None for ep in updated.episodes)
     assert yaml_path.read_text(encoding="utf-8") == before
+    out = capsys.readouterr().out
+    assert "E01：仅检出单侧主题曲且尚未锁定双侧主曲，暂不写入区间（退回字幕推断）" in out
 
 
 @pytest.mark.asyncio
@@ -4983,3 +4985,188 @@ async def test_run_pipeline_fresh_ocr_ai_correct_does_not_call_auto_match_credit
     calls.clear()
     await run_pipeline(cfg, FakeProvider([]), only=["ingest"], correction_provider_factory=lambda: FakeProvider([]))
     assert calls == []
+
+
+def test_auto_match_credits_target_absent_from_fingerprints_and_paired_invalid_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from dataclasses import replace
+
+    from tenmin.ingest import audio_themes, av_match
+    from tenmin.pipeline import auto_match_credits
+    from tests.test_audio_themes import _make_fp
+
+    for n in (1, 2, 3):
+        v = tmp_path / f"E{n:02d}.mp4"
+        v.write_bytes(f"video-{n}".encode("ascii"))
+    (tmp_path / "op.png").write_bytes(b"png")
+
+    # E01、E02 已在缓存中锁定双侧主曲（OP 与 ED）
+    for n in (1, 2):
+        v = tmp_path / f"E{n:02d}.mp4"
+        st = v.stat()
+        fp = replace(
+            _make_fp(n, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=n),
+            video_size=st.st_size,
+            video_mtime_ns=st.st_mtime_ns,
+        )
+        audio_themes.save_fingerprint(tmp_path, fp)
+
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+    monkeypatch.setattr(av_match, "image_hash", lambda path, *, ffmpeg_path: 0)
+    monkeypatch.setattr(
+        av_match,
+        "locate",
+        lambda video, ref, *, start, end, ffmpeg_path: av_match.Match(time=10.0, distance=1),
+    )
+
+    def fail_target_fp(ep, video, duration, *, ffmpeg_path):
+        raise FFmpegError("目标集音轨损坏")
+
+    monkeypatch.setattr(audio_themes, "extract_fingerprint", fail_target_fp)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+
+    # 1. 配有 op_reference 且目标集 E03 截图命中，但 E03 未能提取音频指纹（3 not in fingerprints）
+    #    → 不得借 E01/E02 的双曲锁定把 E03 误判为「已验证无 ED」做单侧写回，也不打印「未检出共同主题曲」
+    ref_yaml = tmp_path / "project.yaml"
+    ref_yaml.write_text(
+        "show: 测试番\nslug: test\ncredits:\n  op_reference: op.png\nepisodes:\n"
+        "  - number: 1\n    video: E01.mp4\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n"
+        "  - number: 2\n    video: E02.mp4\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n"
+        "  - number: 3\n    video: E03.mp4\n",
+        encoding="utf-8",
+    )
+    updated_ref, ref_warns = auto_match_credits(load_project(ref_yaml), [3])
+    ep3_ref = next(e for e in updated_ref.episodes if e.number == 3)
+    assert ep3_ref.op_range is None
+    assert ep3_ref.ed_range is None
+    assert any("音频特征提取失败" in w for w in ref_warns)
+    assert any("未能配齐写入条件" in w for w in ref_warns)
+    assert "未检出共同主题曲" not in capsys.readouterr().out
+
+    # 2. 无参考截图、E03 仅有不完整单侧 OP 章节（catalog_complete=False）且 3 not in fingerprints
+    #    → 同样不得单侧写回，也不得刷出「未检出共同主题曲」或「仅检出单侧主题曲」提示
+    no_ref_yaml = tmp_path / "project.yaml"
+    no_ref_yaml.write_text(
+        "show: 测试番\nslug: test\nepisodes:\n"
+        "  - number: 1\n    video: E01.mp4\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n"
+        "  - number: 2\n    video: E02.mp4\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n"
+        "  - number: 3\n    video: E03.mp4\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(
+            (10.0, 100.0), None, False
+        ),
+    )
+    updated_chap, chap_warns = auto_match_credits(load_project(no_ref_yaml), [3])
+    ep3_chap = next(e for e in updated_chap.episodes if e.number == 3)
+    assert ep3_chap.op_range is None
+    assert ep3_chap.ed_range is None
+    assert any("音频特征提取失败" in w for w in chap_warns)
+    out_chap = capsys.readouterr().out
+    assert "未检出共同主题曲" not in out_chap
+    assert "仅检出单侧主题曲" not in out_chap
+
+    # 3. 无参考截图且无章节、3 not in fingerprints → 只报提取失败警告，不误打「未检出共同主题曲」
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    updated_none, none_warns = auto_match_credits(load_project(no_ref_yaml), [3])
+    ep3_none = next(e for e in updated_none.episodes if e.number == 3)
+    assert ep3_none.op_range is None
+    assert ep3_none.ed_range is None
+    assert any("音频特征提取失败" in w for w in none_warns)
+    assert capsys.readouterr().out == ""
+
+    # 4. E03 已进入 fingerprints，但成对区间重叠被 decide_auto_write 拒绝 → 提示「检出区间取整后无效」，不误报单侧
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: _make_fp(
+            ep, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=ep
+        ),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(
+            (100.0, 190.0), (150.0, 240.0), True
+        ),
+    )
+    updated_pair_bad, pair_bad_warns = auto_match_credits(load_project(no_ref_yaml), [3])
+    assert pair_bad_warns == []
+    ep3_pair_bad = next(e for e in updated_pair_bad.episodes if e.number == 3)
+    assert ep3_pair_bad.op_range is None
+    assert ep3_pair_bad.ed_range is None
+    out_pair_bad = capsys.readouterr().out
+    assert "E03：检出区间取整后无效，暂不写入区间（退回字幕推断）" in out_pair_bad
+    assert "仅检出单侧主题曲" not in out_pair_bad
+
+
+def test_auto_match_credits_skips_source_duration_for_cached_non_target_episodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from dataclasses import replace
+
+    from tenmin.ingest import audio_themes
+    from tenmin.pipeline import auto_match_credits
+    from tests.test_audio_themes import _make_fp
+
+    for n in (1, 2, 3):
+        v = tmp_path / f"E{n:02d}.mp4"
+        v.write_bytes(f"video-{n}".encode("ascii"))
+
+    for n in (1, 2):
+        v = tmp_path / f"E{n:02d}.mp4"
+        st = v.stat()
+        fp = replace(
+            _make_fp(n, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=n),
+            video_size=st.st_size,
+            video_mtime_ns=st.st_mtime_ns,
+        )
+        audio_themes.save_fingerprint(tmp_path, fp)
+
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 测试番\nslug: test\nepisodes:\n"
+        "  - number: 1\n    video: E01.mp4\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n"
+        "  - number: 2\n    video: E02.mp4\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n"
+        "  - number: 3\n    video: E03.mp4\n",
+        encoding="utf-8",
+    )
+
+    probed_episodes: list[int] = []
+
+    def spy_source_duration(cfg, ep):
+        probed_episodes.append(ep.number)
+        return 1440.0
+
+    monkeypatch.setattr("tenmin.pipeline._source_duration", spy_source_duration)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: _make_fp(
+            ep, duration, op=(15.0, 105.0), ed=(1305.0, 1395.0), bg_seed=ep
+        ),
+    )
+
+    updated, warnings = auto_match_credits(load_project(yaml_path), [3])
+    assert warnings == []
+    assert probed_episodes == [3]
+    ep3 = next(e for e in updated.episodes if e.number == 3)
+    assert ep3.op_range is not None and abs(ep3.op_range[0] - 15.0) <= 2.0
+    assert ep3.ed_range is not None and abs(ep3.ed_range[0] - 1305.0) <= 2.0

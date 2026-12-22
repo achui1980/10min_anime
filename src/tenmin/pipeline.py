@@ -1150,6 +1150,7 @@ def auto_match_credits(
             cfg = load_project(cfg.config_path)
         return cfg, warnings
 
+    target_nums = {ep.number for ep in targets}
     video_by_ep: dict[int, Path | None] = {}
     durations: dict[int, float | None] = {}
     for ep in cfg.episodes:
@@ -1159,10 +1160,18 @@ def auto_match_credits(
             continue
         vpath = cfg.video_path(ep)
         video_by_ep[ep.number] = vpath
-        if vpath.is_file():
-            durations[ep.number] = _source_duration(cfg, ep)
-        else:
+        if not vpath.is_file():
             durations[ep.number] = None
+        elif ep.number not in target_nums and (
+            cached := audio_themes.load_cached_fingerprint(
+                audio_themes.fingerprint_cache_path(cfg.root, ep.number),
+                expected_episode=ep.number,
+                video=vpath,
+            )
+        ) is not None:
+            durations[ep.number] = cached.duration
+        else:
+            durations[ep.number] = _source_duration(cfg, ep)
 
     chapters_by_ep: dict[int, audio_themes.ChapterResult] = {}
     for ep in targets:
@@ -1215,6 +1224,7 @@ def auto_match_credits(
             ep.number, audio_themes.ChapterResult(None, None, False)
         )
         theme_op, theme_ed = theme_solution.ranges.get(ep.number, (None, None))
+        ep_themes_locked = both_themes_locked and ep.number in fingerprints
 
         # OP 侧按优先级选择：手工截图（含显式失败不回落） > 容器章节 > 跨集音频
         op_failed_reason: str | None = None
@@ -1230,17 +1240,17 @@ def auto_match_credits(
                 op_single_ok = False
             else:
                 op_src = "截图+音频，估计" if op_av is not None and op_av.estimated else "截图+音频"
-                op_single_ok = both_themes_locked or (
+                op_single_ok = ep_themes_locked or (
                     chap.catalog_complete and chap.ed_range is None
                 )
         elif chap.op_range is not None:
             op_val = chap.op_range
             op_src = "章节"
-            op_single_ok = chap.catalog_complete or both_themes_locked
+            op_single_ok = chap.catalog_complete or ep_themes_locked
         else:
             op_val = theme_op
             op_src = "跨集音频" if theme_op is not None else None
-            op_single_ok = both_themes_locked or (
+            op_single_ok = ep_themes_locked or (
                 chap.catalog_complete and chap.ed_range is None
             )
 
@@ -1258,17 +1268,17 @@ def auto_match_credits(
                 ed_single_ok = False
             else:
                 ed_src = "截图+音频，估计" if ed_av is not None and ed_av.estimated else "截图+音频"
-                ed_single_ok = both_themes_locked or (
+                ed_single_ok = ep_themes_locked or (
                     chap.catalog_complete and chap.op_range is None
                 )
         elif chap.ed_range is not None:
             ed_val = chap.ed_range
             ed_src = "章节"
-            ed_single_ok = chap.catalog_complete or both_themes_locked
+            ed_single_ok = chap.catalog_complete or ep_themes_locked
         else:
             ed_val = theme_ed
             ed_src = "跨集音频" if theme_ed is not None else None
-            ed_single_ok = both_themes_locked or (
+            ed_single_ok = ep_themes_locked or (
                 chap.catalog_complete and chap.op_range is None
             )
 
@@ -1289,14 +1299,16 @@ def auto_match_credits(
         if decision is None:
             if "op" in overrides or "ed" in overrides:
                 warnings.append(f"E{ep.number:02d} OP/ED 未能配齐写入条件，保持未手填")
-            elif len(fingerprints) >= 2:
+            elif ep.number in fingerprints and len(fingerprints) >= 2:
                 if op_val is None and ed_val is None:
                     print(f"E{ep.number:02d}：未检出共同主题曲，本次按字幕推断")
-                else:
+                elif op_val is None or ed_val is None:
                     print(
                         f"E{ep.number:02d}：仅检出单侧主题曲且尚未锁定双侧主曲，"
-                        "本次保持未手填并按字幕推断"
+                        "暂不写入区间（退回字幕推断）"
                     )
+                else:
+                    print(f"E{ep.number:02d}：检出区间取整后无效，暂不写入区间（退回字幕推断）")
             continue
 
         op_write, ed_write = decision

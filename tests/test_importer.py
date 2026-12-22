@@ -1882,3 +1882,68 @@ def test_infer_ranges_unifies_bounds_clamping_and_validation_via_decide_auto_wri
     )
     assert collapsed_single.write is None
     assert collapsed_single.note == "取整到整秒后区间无效，两个都不写"
+
+
+@pytest.mark.asyncio
+async def test_import_auto_detect_skips_source_duration_for_cached_registered_episodes(
+    tmp_path: Path, golden_srt_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from dataclasses import replace
+
+    from tenmin.ingest import audio_themes
+    from tests.test_audio_themes import _make_fp
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    for n in (1, 2):
+        v = proj_dir / f"E{n:02d}.mkv"
+        v.write_bytes(f"video-{n}".encode("ascii"))
+        st = v.stat()
+        fp = replace(
+            _make_fp(n, 1420.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=n),
+            video_size=st.st_size,
+            video_mtime_ns=st.st_mtime_ns,
+        )
+        audio_themes.save_fingerprint(proj_dir, fp)
+
+    yaml_path = proj_dir / "project.yaml"
+    yaml_path.write_text(
+        "show: 才女的侍从\nslug: proj\nepisodes:\n"
+        "  - number: 1\n    video: E01.mkv\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n"
+        "  - number: 2\n    video: E02.mkv\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n",
+        encoding="utf-8",
+    )
+
+    in_dir = tmp_path / "incoming"
+    in_dir.mkdir()
+    (in_dir / "Show E03.mkv").write_bytes(b"video-3")
+    (in_dir / "Show E03.srt").write_bytes(golden_srt_path.read_bytes())
+
+    probed_episodes: list[int] = []
+
+    def spy_source_duration(cfg, ep):
+        probed_episodes.append(ep.number)
+        return 1420.0
+
+    monkeypatch.setattr("tenmin.importer._source_duration", spy_source_duration)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: _make_fp(
+            ep, duration, op=(15.0, 105.0), ed=(1305.0, 1395.0), bg_seed=ep
+        ),
+    )
+
+    plan = await build_import_plan(load_project(yaml_path), in_dir, provider_factory=_no_llm)
+    assert probed_episodes == [3]
+    assert len(plan.items) == 1
+    write = plan.items[0].ranges.write
+    assert write is not None
+    op_w, ed_w = write
+    assert op_w is not None and abs(op_w[0] - 15.0) <= 2.0
+    assert ed_w is not None and abs(ed_w[0] - 1305.0) <= 2.0

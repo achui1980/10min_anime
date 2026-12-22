@@ -338,7 +338,7 @@ def load_cached_fingerprint(
                 return None
         head_env = _decode_envelope(head_frames, head_b64)
         tail_env = _decode_envelope(tail_frames, tail_b64)
-    except (OSError, ValueError, TypeError, KeyError, zlib.error):
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, zlib.error):
         return None
     return EpisodeFingerprint(
         episode=episode,

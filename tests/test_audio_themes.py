@@ -416,6 +416,7 @@ def test_fingerprint_cache_roundtrip_and_readonly_reuse_when_video_deleted(tmp_p
         {"episode": True},
         {"head_frames": 999_999},
         {"duration": 120.0},
+        {"duration": 10**400},
     ):
         tampered = {**raw_doc, **bad_patch}
         cache_path.write_text(json.dumps(tampered), encoding="utf-8")
