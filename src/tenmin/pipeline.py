@@ -1040,21 +1040,6 @@ def _short_error(error: BaseException) -> str:
     return (str(error) or type(error).__name__).splitlines()[0]
 
 
-def _target_chapters_sufficient(chap: Any, overrides: dict[str, Path]) -> bool:
-    """判断单集未配截图的侧是否已由容器章节完整搞定（含完整编目确认的单侧缺席）。"""
-    op_done = (
-        "op" in overrides
-        or chap.op_range is not None
-        or (chap.ed_range is not None and chap.catalog_complete and "ed" not in overrides)
-    )
-    ed_done = (
-        "ed" in overrides
-        or chap.ed_range is not None
-        or (chap.op_range is not None and chap.catalog_complete and "op" not in overrides)
-    )
-    return op_done and ed_done
-
-
 def auto_fetch_glossary(cfg: ProjectConfig) -> tuple[ProjectConfig, list[str]]:
     """配了 ``animeko_subject`` 就把 animeko 角色名追加进 glossary；没配直接返回。
 
@@ -1126,8 +1111,7 @@ def auto_match_credits(
             raise
         except (FFmpegError, FileNotFoundError, OSError, ValueError) as error:
             warnings.append(f"OP/ED 参考截图读取失败，按未手填区间继续：{_short_error(error)}")
-            if not need_auto:
-                return cfg, warnings
+            return cfg, warnings
 
     av_matched: dict[int, tuple[importer.AvSide | None, importer.AvSide | None]] = {}
     if references and targets:
@@ -1181,22 +1165,11 @@ def auto_match_credits(
             durations[ep.number] = None
 
     chapters_by_ep: dict[int, audio_themes.ChapterResult] = {}
-    unreadable_containers: set[int] = set()
-    target_nums = {ep.number for ep in targets}
-    for ep in cfg.episodes:
+    for ep in targets:
         vpath = video_by_ep.get(ep.number)
         dur = durations.get(ep.number)
         if vpath is None or not vpath.is_file() or dur is None:
             continue
-        if ep.number not in target_nums:
-            cache_path = audio_themes.fingerprint_cache_path(cfg.root, ep.number)
-            if (
-                audio_themes.load_cached_fingerprint(
-                    cache_path, expected_episode=ep.number, video=vpath
-                )
-                is not None
-            ):
-                continue
         try:
             chapters_by_ep[ep.number] = audio_themes.probe_chapters(
                 vpath, dur, ffprobe_path=cfg.render.ffprobe_path
@@ -1204,37 +1177,24 @@ def auto_match_credits(
         except FFmpegBinaryError:
             raise
         except (FFmpegError, OSError, ValueError):
-            unreadable_containers.add(ep.number)
             continue
 
-    # 只要仍有目标集未能单靠章节搞定未配截图侧（或无目标集但需预热缓存），就汇总指纹做跨集求解
-    need_audio_solve = not targets or any(
-        not _target_chapters_sufficient(
-            chapters_by_ep.get(ep.number, audio_themes.ChapterResult(None, None, False)),
-            overrides,
-        )
-        for ep in targets
+    sources = [
+        (ep.number, video_by_ep.get(ep.number), durations.get(ep.number))
+        for ep in cfg.episodes
+    ]
+    fingerprints, _ = audio_themes.collect_fingerprints(
+        cfg.root,
+        sources,
+        ffmpeg_path=cfg.render.ffmpeg_path,
+        persist=True,
+        warnings=warnings,
     )
-    fingerprints: dict[int, audio_themes.EpisodeFingerprint] = {}
-    theme_solution = audio_themes.ThemeSolution(op_locked=False, ed_locked=False, ranges={})
-    if need_audio_solve:
-        sources = [
-            (
-                ep.number,
-                video_by_ep.get(ep.number),
-                None if ep.number in unreadable_containers else durations.get(ep.number),
-            )
-            for ep in cfg.episodes
-        ]
-        fingerprints, _ = audio_themes.collect_fingerprints(
-            cfg.root,
-            sources,
-            ffmpeg_path=cfg.render.ffmpeg_path,
-            persist=True,
-            warnings=warnings,
-        )
-        if targets:
-            theme_solution = audio_themes.solve_episode_themes(fingerprints)
+    theme_solution = (
+        audio_themes.solve_episode_themes(fingerprints)
+        if targets
+        else audio_themes.ThemeSolution(op_locked=False, ed_locked=False, ranges={})
+    )
 
     both_themes_locked = theme_solution.op_locked and theme_solution.ed_locked
     wrote = False
@@ -1267,9 +1227,12 @@ def auto_match_credits(
                     if op_av is not None and op_av.reason
                     else "OP 参考截图未命中"
                 )
+                op_single_ok = False
             else:
                 op_src = "截图+音频，估计" if op_av is not None and op_av.estimated else "截图+音频"
-            op_single_ok = False
+                op_single_ok = both_themes_locked or (
+                    chap.catalog_complete and chap.ed_range is None
+                )
         elif chap.op_range is not None:
             op_val = chap.op_range
             op_src = "章节"
@@ -1277,7 +1240,9 @@ def auto_match_credits(
         else:
             op_val = theme_op
             op_src = "跨集音频" if theme_op is not None else None
-            op_single_ok = both_themes_locked or chap.catalog_complete
+            op_single_ok = both_themes_locked or (
+                chap.catalog_complete and chap.ed_range is None
+            )
 
         # ED 侧按优先级选择：手工截图（含显式失败不回落） > 容器章节 > 跨集音频
         ed_failed_reason: str | None = None
@@ -1290,9 +1255,12 @@ def auto_match_credits(
                     if ed_av is not None and ed_av.reason
                     else "ED 参考截图未命中"
                 )
+                ed_single_ok = False
             else:
                 ed_src = "截图+音频，估计" if ed_av is not None and ed_av.estimated else "截图+音频"
-            ed_single_ok = False
+                ed_single_ok = both_themes_locked or (
+                    chap.catalog_complete and chap.op_range is None
+                )
         elif chap.ed_range is not None:
             ed_val = chap.ed_range
             ed_src = "章节"
@@ -1300,7 +1268,9 @@ def auto_match_credits(
         else:
             ed_val = theme_ed
             ed_src = "跨集音频" if theme_ed is not None else None
-            ed_single_ok = both_themes_locked or chap.catalog_complete
+            ed_single_ok = both_themes_locked or (
+                chap.catalog_complete and chap.op_range is None
+            )
 
         if op_failed_reason or ed_failed_reason:
             reasons = [r for r in (op_failed_reason, ed_failed_reason) if r]
@@ -1928,12 +1898,7 @@ async def run_pipeline(
         has_credit_refs = (
             cfg.credits.op_reference is not None or cfg.credits.ed_reference is not None
         )
-        if (
-            force
-            or cfg.ocr.ai_correct
-            or has_credit_refs
-            or not _ingest_already_fresh(cfg, active)
-        ):
+        if force or has_credit_refs or not _ingest_already_fresh(cfg, active):
             cfg, match_warnings = auto_match_credits(cfg, target_numbers)
             warnings.extend(match_warnings)
         paths = Paths(cfg.root)

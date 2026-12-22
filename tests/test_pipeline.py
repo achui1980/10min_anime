@@ -81,6 +81,7 @@ def project(tmp_path, golden_srt_path):
             "target_seconds": 240,
             "episodes": [{"number": 2, "srt": "srt/E02.srt"}],
             "llm": {"factual_review_enabled": False},
+            "credits": {"auto_detect": False},
         }
     )
     cfg.bind_root(root)
@@ -4788,3 +4789,197 @@ async def test_run_pipeline_wires_auto_detect_and_skips_when_disabled_or_fresh(
     await run_pipeline(reloaded, FakeProvider([]), only=["ingest"], reporter=reporter)
     assert probe_calls == []
     assert ("stage_skip", "ingest") in reporter.calls
+
+
+def test_auto_match_credits_chapter_probe_failure_falls_back_to_audio_and_surfaces_audio_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tenmin.ingest import audio_themes
+    from tenmin.pipeline import auto_match_credits
+    from tests.test_audio_themes import _make_fp
+
+    for n in (1, 2):
+        (tmp_path / f"E{n:02d}.mp4").write_bytes(f"v{n}".encode("ascii"))
+
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 测试番\nslug: test\nepisodes:\n"
+        "  - number: 1\n    video: E01.mp4\n"
+        "  - number: 2\n    video: E02.mp4\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+
+    probed_chapters: list[str] = []
+
+    def fail_chapters(video, duration, *, ffprobe_path):
+        probed_chapters.append(Path(video).name)
+        raise FFmpegError("章节探测失败")
+
+    fp_map = {
+        1: _make_fp(1, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=1),
+        2: _make_fp(2, 1440.0, op=(25.0, 115.0), ed=(1300.0, 1390.0), bg_seed=2),
+    }
+    monkeypatch.setattr(audio_themes, "probe_chapters", fail_chapters)
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: fp_map[ep],
+    )
+
+    # E01 已手填时，章节探测只针对目标集 E02；probe_chapters 报错后仍回落跨集音频对齐
+    yaml_with_manual_e1 = tmp_path / "manual_e1"
+    yaml_with_manual_e1.mkdir()
+    for n in (1, 2):
+        (yaml_with_manual_e1 / f"E{n:02d}.mp4").write_bytes(f"v{n}".encode("ascii"))
+    manual_yaml = yaml_with_manual_e1 / "project.yaml"
+    manual_yaml.write_text(
+        "show: 测试番\nslug: test\nepisodes:\n"
+        "  - number: 1\n    video: E01.mp4\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n"
+        "  - number: 2\n    video: E02.mp4\n",
+        encoding="utf-8",
+    )
+    updated, warns = auto_match_credits(load_project(manual_yaml), [2])
+    assert warns == []
+    assert probed_chapters == ["E02.mp4"]
+    ep2 = next(e for e in updated.episodes if e.number == 2)
+    assert ep2.op_range is not None and abs(ep2.op_range[0] - 25.0) <= 2.0
+    assert ep2.ed_range is not None and abs(ep2.ed_range[0] - 1300.0) <= 2.0
+
+    # 当章节探测与音频特征提取均失败时，必须把音频提取失败记入 warnings
+    def fail_audio(ep, video, duration, *, ffmpeg_path):
+        raise FFmpegError("音轨解码失败")
+
+    monkeypatch.setattr(audio_themes, "extract_fingerprint", fail_audio)
+    _, audio_warns = auto_match_credits(load_project(yaml_path), [1, 2])
+    assert len(audio_warns) == 2
+    assert all("音频特征提取失败" in w for w in audio_warns)
+
+
+def test_auto_match_credits_bad_reference_and_confirmed_single_side_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tenmin.ingest import audio_themes, av_match
+    from tenmin.pipeline import auto_match_credits
+    from tests.test_audio_themes import _make_fp
+
+    for n in (1, 2, 3):
+        (tmp_path / f"E{n:02d}.mp4").write_bytes(f"v{n}".encode("ascii"))
+
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 测试番\nslug: test\ncredits:\n  op_reference: missing_op.png\nepisodes:\n"
+        "  - number: 1\n    video: E01.mp4\n"
+        "  - number: 2\n    video: E02.mp4\n"
+        "  - number: 3\n    video: E03.mp4\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+
+    # 参考截图缺失时直接返回单条读取失败警告，不继续跑后续流程制造逐集「未命中」假警告
+    _, bad_ref_warns = auto_match_credits(load_project(yaml_path), [1, 2, 3])
+    assert len(bad_ref_warns) == 1
+    assert "参考截图读取失败" in bad_ref_warns[0]
+    assert not any("未命中" in w for w in bad_ref_warns)
+
+    # 补上有效 op.png，E01/E02 锁定双侧主曲，E03 大结局无共同 ED → OP 截图成功时允许受控单侧写回
+    (tmp_path / "missing_op.png").write_bytes(b"png")
+    monkeypatch.setattr(av_match, "image_hash", lambda path, *, ffmpeg_path: 0)
+    monkeypatch.setattr(
+        av_match,
+        "locate",
+        lambda video, ref, *, start, end, ffmpeg_path: av_match.Match(time=10.0, distance=1),
+    )
+    fp_map = {
+        1: _make_fp(1, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=1),
+        2: _make_fp(2, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=2),
+        3: _make_fp(3, 1440.0, op=(10.0, 100.0), ed=None, bg_seed=3),
+    }
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: fp_map[ep],
+    )
+
+    updated, ok_warns = auto_match_credits(load_project(yaml_path), [3])
+    assert ok_warns == []
+    ep3 = next(e for e in updated.episodes if e.number == 3)
+    assert ep3.op_range == (10.0, 100.0)
+    assert ep3.ed_range is None
+    out = capsys.readouterr().out
+    assert "E03：OP 10–100 秒（截图+音频，估计；ED 未检出共同主题曲），已写入 project.yaml" in out
+
+    # 对称验证 ed_reference：完整编目章节明确无 OP 时单侧写回 ED；未获确认的单集则不写并提示
+    ed_dir = tmp_path / "ed_override"
+    ed_dir.mkdir()
+    (ed_dir / "ed.png").write_bytes(b"png")
+    (ed_dir / "E01.mkv").write_bytes(b"v1")
+    ed_yaml = ed_dir / "project.yaml"
+    ed_yaml.write_text(
+        "show: 测试番\nslug: edtest\ncredits:\n  ed_reference: ed.png\nepisodes:\n"
+        "  - number: 1\n    video: E01.mkv\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        av_match,
+        "locate",
+        lambda video, ref, *, start, end, ffmpeg_path: av_match.Match(time=1310.0, distance=1),
+    )
+    _, unconfirmed_warns = auto_match_credits(load_project(ed_yaml), [1])
+    assert any("未能配齐写入条件" in w for w in unconfirmed_warns)
+    assert load_project(ed_yaml).episodes[0].ed_range is None
+
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(
+            None, (1310.0, 1400.0), True
+        ),
+    )
+    ed_updated, ed_warns = auto_match_credits(load_project(ed_yaml), [1])
+    assert ed_warns == []
+    assert ed_updated.episodes[0].op_range is None
+    assert ed_updated.episodes[0].ed_range == (1310.0, 1440.0)
+    ed_out = capsys.readouterr().out
+    assert "E01：ED 1310–1440 秒（截图+音频，估计；OP 未检出共同主题曲），已写入 project.yaml" in ed_out
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_fresh_ocr_ai_correct_does_not_call_auto_match_credits(
+    tmp_path: Path, golden_srt_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    srt_dir = tmp_path / "srt"
+    srt_dir.mkdir()
+    (srt_dir / "E01.srt").write_bytes(golden_srt_path.read_bytes())
+    (tmp_path / "E01.mp4").write_bytes(b"v1")
+
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 测试番\nslug: test\nocr:\n  ai_correct: true\nepisodes:\n"
+        "  - number: 1\n    srt: srt/E01.srt\n    video: E01.mp4\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+
+    calls: list[list[int]] = []
+
+    def spy_auto_match(cfg, numbers):
+        calls.append(list(numbers))
+        return cfg, []
+
+    monkeypatch.setattr("tenmin.pipeline.auto_match_credits", spy_auto_match)
+
+    # 首次运行尚未生成对白轨与 ingest.done → 调用 auto_match_credits 一次
+    cfg = load_project(yaml_path)
+    await run_pipeline(cfg, FakeProvider([]), only=["ingest"], correction_provider_factory=lambda: FakeProvider([]))
+    assert calls == [[1]]
+
+    # 已完成且 ingest.done 处于新鲜状态时，即使 ocr.ai_correct=True，非 --force 运行也不重复调 auto_match_credits
+    calls.clear()
+    await run_pipeline(cfg, FakeProvider([]), only=["ingest"], correction_provider_factory=lambda: FakeProvider([]))
+    assert calls == []
