@@ -1,6 +1,6 @@
 import pytest
 
-from tenmin.ingest.credits import find_credit_ranges, in_credit_window, is_credits
+from tenmin.ingest.credits import find_credit_ranges, in_credit_window, is_credits, round_range
 from tenmin.models import DialogueLine
 
 
@@ -346,3 +346,12 @@ def test_in_credit_window_manual_range_ignores_unknown_duration():
     """
     assert in_credit_window(100.0, 0.0) is False
     assert in_credit_window(100.0, 0.0, op=(60.0, 150.0)) is True
+
+
+def test_round_range_floors_and_rejects_collapsed_or_non_finite():
+    assert round_range((63.5, 153.5)) == (63.0, 153.0)
+    assert round_range((0.5, 90.5)) == (0.0, 90.0)
+    assert round_range((10.2, 10.8)) is None
+    assert round_range((11.0, 10.0)) is None
+    assert round_range((float("nan"), 90.0)) is None
+    assert round_range((0.0, float("inf"))) is None

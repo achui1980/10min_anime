@@ -324,3 +324,16 @@ def find_credit_ranges(
     ed = min(ed_candidates, key=lambda c: c[0]) if ed_candidates else None
 
     return op, ed
+
+
+def round_range(value: tuple[float, float]) -> tuple[float, float] | None:
+    """起点和终点都向下取整到整秒（63.5 → 63，0.5 → 0）。
+
+    取整后 start >= end 或含非有限值时返回 None：调用方把它当推断失败，不写入。
+    """
+    if not (math.isfinite(value[0]) and math.isfinite(value[1])):
+        return None
+    start, end = (float(math.floor(x)) for x in value)
+    if start >= end:
+        return None
+    return (start, end)
