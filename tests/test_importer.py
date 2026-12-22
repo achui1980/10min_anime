@@ -1837,3 +1837,48 @@ def test_auto_side_is_frozen_and_round_range_reexported():
     assert side.confirmed_single is False
     with pytest.raises(FrozenInstanceError):
         side.range = None  # type: ignore[misc]
+
+
+def test_infer_ranges_unifies_bounds_clamping_and_validation_via_decide_auto_write(
+    tmp_path: Path, golden_srt_path: Path
+):
+    cfg = _project(tmp_path)
+    video = _touch(tmp_path / "e02.mkv")
+
+    # 成对区间中 ED 末尾略超片长时，向 duration 夹紧后再向下取整
+    clamped = infer_ranges(
+        cfg,
+        number=2,
+        srt=golden_srt_path,
+        video=video,
+        op_auto=importer.AutoSide((10.4, 100.8), "audio"),
+        ed_auto=importer.AutoSide((1350.0, 1425.0), "subtitle"),
+        duration=1420.4,
+    )
+    assert clamped.write == ((10.0, 100.0), (1350.0, 1420.0))
+
+    # 成对区间含负起点 → 拒绝写入并报取整后区间无效
+    neg_start = infer_ranges(
+        cfg,
+        number=2,
+        srt=golden_srt_path,
+        video=video,
+        op_auto=importer.AutoSide((-2.0, 88.0), "audio"),
+        ed_auto=importer.AutoSide((1310.0, 1400.0), "audio"),
+        duration=1420.0,
+    )
+    assert neg_start.write is None
+    assert neg_start.note == "取整到整秒后区间无效，两个都不写"
+
+    # 已确认单侧区间夹紧到 duration 后折叠（1419.5..1419.8 → 1419..1419）→ 报取整后区间无效
+    collapsed_single = infer_ranges(
+        cfg,
+        number=2,
+        srt=golden_srt_path,
+        video=video,
+        op_auto=importer.AutoSide(None, "audio", confirmed_single=True),
+        ed_auto=importer.AutoSide((1419.5, 1422.0), "audio", confirmed_single=True),
+        duration=1419.8,
+    )
+    assert collapsed_single.write is None
+    assert collapsed_single.note == "取整到整秒后区间无效，两个都不写"

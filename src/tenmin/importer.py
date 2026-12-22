@@ -727,27 +727,25 @@ def infer_ranges(
             note += "（" + "；".join(reasons) + "）"
         return preview(note=note)
 
-    if op_range is not None and ed_range is not None:
-        op = round_range(op_range)
-        ed = round_range(ed_range)
-        if op is None or ed is None or op[1] > ed[0]:
-            return preview(note="取整到整秒后区间无效，两个都不写")
-        return preview(write=(op, ed))
-
-    if (op_range is not None and round_range(op_range) is None) or (
-        ed_range is not None and round_range(ed_range) is None
-    ):
-        return preview(note="取整到整秒后区间无效，两个都不写")
-
+    op_confirmed = op_single_ok and ed_av is None
+    ed_confirmed = ed_single_ok and op_av is None
     decision = audio_themes.decide_auto_write(
         duration=resolved_duration,
         op_range=op_range,
         ed_range=ed_range,
-        op_confirmed_single=op_single_ok and ed_av is None,
-        ed_confirmed_single=ed_single_ok and op_av is None,
+        op_confirmed_single=op_confirmed,
+        ed_confirmed_single=ed_confirmed,
     )
     if decision is not None:
         return preview(write=decision)
+    if (
+        (op_range is not None and ed_range is not None)
+        or (op_range is not None and op_confirmed)
+        or (ed_range is not None and ed_confirmed)
+        or (op_range is not None and round_range(op_range) is None)
+        or (ed_range is not None and round_range(ed_range) is None)
+    ):
+        return preview(note="取整到整秒后区间无效，两个都不写")
     if (
         op_auto is not None
         and ed_auto is not None
