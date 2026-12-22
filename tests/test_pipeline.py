@@ -4438,3 +4438,353 @@ async def test_registering_a_new_episode_leaves_the_existing_one_untouched(
         p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in slice_dir.glob("E02.*.json")
     }
     assert slices_after == slices_before
+
+
+# --- 免截图自动检测 OP/ED 与受控单侧写回 -------------------------------------
+
+
+def test_register_episode_allows_single_range_only_when_explicitly_enabled(tmp_path: Path):
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text("show: 测试番\nslug: test\nepisodes: []\n", encoding="utf-8")
+    video = tmp_path / "E01.mp4"
+    video.write_bytes(b"fake-video")
+    cfg = load_project(yaml_path)
+
+    # 默认 allow_single_range=False 仍拒绝半边区间
+    with pytest.raises(ValueError, match="成对"):
+        register_episode(cfg, episode=1, srt=None, video=video, op_range=(0.0, 90.0))
+
+    # 显式开启 allow_single_range=True 允许单侧写入（OP 单侧与 ED 单侧均覆盖）
+    updated = register_episode(
+        cfg,
+        episode=1,
+        srt=None,
+        video=video,
+        op_range=(0.0, 90.0),
+        ed_range=None,
+        allow_single_range=True,
+    )
+    ep1 = next(e for e in updated.episodes if e.number == 1)
+    assert ep1.op_range == (0.0, 90.0)
+    assert ep1.ed_range is None
+
+    updated2 = register_episode(
+        updated,
+        episode=2,
+        srt=None,
+        video=video,
+        op_range=None,
+        ed_range=(1310.0, 1400.0),
+        allow_single_range=True,
+    )
+    ep2 = next(e for e in updated2.episodes if e.number == 2)
+    assert ep2.op_range is None
+    assert ep2.ed_range == (1310.0, 1400.0)
+
+    reloaded = load_project(yaml_path)
+    assert [(e.number, e.op_range, e.ed_range) for e in reloaded.episodes] == [
+        (1, (0.0, 90.0), None),
+        (2, None, (1310.0, 1400.0)),
+    ]
+
+
+def test_auto_match_credits_cold_start_then_incremental_run_only_writes_target_episode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tenmin.ingest import audio_themes
+    from tenmin.pipeline import auto_match_credits
+    from tests.test_audio_themes import _make_fp
+
+    v1 = tmp_path / "E01.mp4"
+    v2 = tmp_path / "E02.mp4"
+    v1.write_bytes(b"video-1")
+    v2.write_bytes(b"video-2")
+
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        f"show: 测试番\nslug: test\nepisodes:\n  - number: 1\n    video: {v1.name}\n",
+        encoding="utf-8",
+    )
+
+    fp_map = {
+        1: _make_fp(1, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=1),
+        2: _make_fp(2, 1440.0, op=(25.0, 115.0), ed=(1300.0, 1390.0), bg_seed=2),
+    }
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: fp_map[ep],
+    )
+
+    # 第 1 集单集冷启动：提取并落盘 E01 指纹缓存，但不足 2 集不写区间、不报错
+    cfg1 = load_project(yaml_path)
+    cfg1_after, warns1 = auto_match_credits(cfg1, [1])
+    assert warns1 == []
+    ep1_after = next(e for e in cfg1_after.episodes if e.number == 1)
+    assert ep1_after.op_range is None
+    assert (tmp_path / "meta" / "audio-themes" / "E01.json").is_file()
+    assert capsys.readouterr().out == ""
+
+    # 模拟 E01 源视频在追更前已从磁盘删掉，随后只跑第 2 集（numbers=[2]）
+    v1.unlink()
+    cfg2 = register_episode(cfg1_after, episode=2, srt=None, video=v2)
+    cfg2_after, warns2 = auto_match_credits(cfg2, [2])
+    assert warns2 == []
+
+    # 只写本次运行的目标集 E02，绝不回头改写历史集 E01
+    ep1_final = next(e for e in cfg2_after.episodes if e.number == 1)
+    ep2_final = next(e for e in cfg2_after.episodes if e.number == 2)
+    assert ep1_final.op_range is None
+    assert ep1_final.ed_range is None
+    assert ep2_final.op_range is not None and abs(ep2_final.op_range[0] - 25.0) <= 2.0
+    assert ep2_final.ed_range is not None and abs(ep2_final.ed_range[0] - 1300.0) <= 2.0
+    out = capsys.readouterr().out
+    assert "E02：" in out and "（跨集音频）" in out and "已写入 project.yaml" in out
+
+
+def test_auto_match_credits_screenshot_failure_does_not_fallback_to_audio_themes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tenmin.ingest import audio_themes, av_match
+    from tenmin.pipeline import auto_match_credits
+    from tests.test_audio_themes import _make_fp
+
+    op_img = tmp_path / "op.png"
+    op_img.write_bytes(b"fake-png")
+    v1 = tmp_path / "E01.mp4"
+    v2 = tmp_path / "E02.mp4"
+    v1.write_bytes(b"v1")
+    v2.write_bytes(b"v2")
+
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 测试番\nslug: test\ncredits:\n  op_reference: op.png\n"
+        f"episodes:\n  - number: 1\n    video: {v1.name}\n  - number: 2\n    video: {v2.name}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+    monkeypatch.setattr(av_match, "image_hash", lambda path, *, ffmpeg_path: 0)
+    # 模拟 E01 的 OP 手工截图距离 30/64 匹配失败，E02 距离 2/64 匹配成功
+    monkeypatch.setattr(
+        av_match,
+        "locate",
+        lambda video, ref, *, start, end, ffmpeg_path: (
+            av_match.Match(time=10.0, distance=30)
+            if Path(video).name == "E01.mp4"
+            else av_match.Match(time=10.0, distance=2)
+        ),
+    )
+    fp_map = {
+        1: _make_fp(1, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=1),
+        2: _make_fp(2, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=2),
+    }
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: fp_map[ep],
+    )
+
+    cfg = load_project(yaml_path)
+    updated, warnings = auto_match_credits(cfg, [1, 2])
+    # E01 的 OP 配了手工截图但匹配失败 → 不得偷偷用 audio_themes 的 OP 覆盖，且产生警告
+    ep1 = next(e for e in updated.episodes if e.number == 1)
+    assert ep1.op_range is None
+    assert ep1.ed_range is None
+    assert any("距离" in w for w in warnings)
+    # E02 的 OP 截图命中，ED 由跨集音频补齐 → 成对写回
+    ep2 = next(e for e in updated.episodes if e.number == 2)
+    assert ep2.op_range == (10.0, 100.0)
+    assert ep2.ed_range is not None and abs(ep2.ed_range[0] - 1310.0) <= 2.0
+
+
+def test_auto_match_credits_confirmed_single_side_writes_finale_and_chapter_special(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tenmin.ingest import audio_themes
+    from tenmin.pipeline import auto_match_credits
+    from tests.test_audio_themes import _make_fp
+
+    for n in (1, 2, 3):
+        (tmp_path / f"E{n:02d}.mp4").write_bytes(f"v{n}".encode("ascii"))
+
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 测试番\nslug: test\nepisodes:\n"
+        "  - number: 1\n    video: E01.mp4\n"
+        "  - number: 2\n    video: E02.mp4\n"
+        "  - number: 3\n    video: E03.mp4\n",
+        encoding="utf-8",
+    )
+
+    # E01/E02 同时锁定主 OP 与主 ED；E03 为大结局特殊集（有共同 OP，无共同 ED）
+    fp_map = {
+        1: _make_fp(1, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=1),
+        2: _make_fp(2, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=2),
+        3: _make_fp(3, 1440.0, op=(10.0, 100.0), ed=None, bg_seed=3),
+    }
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: fp_map[ep],
+    )
+
+    cfg = load_project(yaml_path)
+    updated, warnings = auto_match_credits(cfg, [3])
+    assert warnings == []
+    ep3 = next(e for e in updated.episodes if e.number == 3)
+    assert ep3.op_range is not None and abs(ep3.op_range[0] - 10.0) <= 2.0
+    assert ep3.ed_range is None
+    out = capsys.readouterr().out
+    assert "E03：OP " in out
+    assert "跨集音频；ED 未检出共同主题曲" in out
+    assert "已写入 project.yaml" in out
+
+    # 单集完整编目章节明确无 OP（仅 ED）时，同样允许受控单侧写回并打印摘要
+    chap_dir = tmp_path / "chap_proj"
+    chap_dir.mkdir()
+    (chap_dir / "E01.mkv").write_bytes(b"mkv")
+    chap_yaml = chap_dir / "project.yaml"
+    chap_yaml.write_text(
+        "show: 章节番\nslug: chap\nepisodes:\n  - number: 1\n    video: E01.mkv\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(
+            None, (1310.0, 1400.0), True
+        ),
+    )
+    chap_cfg, chap_warns = auto_match_credits(load_project(chap_yaml), [1])
+    assert chap_warns == []
+    chap_ep1 = chap_cfg.episodes[0]
+    assert chap_ep1.op_range is None
+    assert chap_ep1.ed_range == (1310.0, 1400.0)
+    chap_out = capsys.readouterr().out
+    assert "E01：ED 1310–1400 秒（章节；OP 未检出共同主题曲），已写入 project.yaml" in chap_out
+
+
+def test_auto_match_credits_unconfirmed_single_side_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tenmin.ingest import audio_themes
+    from tenmin.pipeline import auto_match_credits
+    from tests.test_audio_themes import _make_fp
+
+    for n in (1, 2):
+        (tmp_path / f"E{n:02d}.mp4").write_bytes(f"v{n}".encode("ascii"))
+
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 测试番\nslug: test\nepisodes:\n"
+        "  - number: 1\n    video: E01.mp4\n"
+        "  - number: 2\n    video: E02.mp4\n",
+        encoding="utf-8",
+    )
+    before = yaml_path.read_text(encoding="utf-8")
+
+    # 全项目仅锁定 OP 主曲，ED 每集不同（ed_locked=False）→ 单侧未获双曲模板确认，两侧均不写
+    fp_map = {
+        1: _make_fp(1, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=1, ed_seed=3001),
+        2: _make_fp(2, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=2, ed_seed=3002),
+    }
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: fp_map[ep],
+    )
+
+    updated, warnings = auto_match_credits(load_project(yaml_path), [1, 2])
+    assert warnings == []
+    assert (tmp_path / "meta" / "audio-themes" / "E01.json").is_file()
+    assert (tmp_path / "meta" / "audio-themes" / "E02.json").is_file()
+    assert all(ep.op_range is None and ep.ed_range is None for ep in updated.episodes)
+    assert yaml_path.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_wires_auto_detect_and_skips_when_disabled_or_fresh(
+    tmp_path: Path, golden_srt_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tenmin.ingest import audio_themes
+    from tests.test_audio_themes import _make_fp
+
+    srt_dir = tmp_path / "srt"
+    srt_dir.mkdir()
+    srt_bytes = golden_srt_path.read_bytes()
+    for n in (1, 2):
+        (srt_dir / f"E{n:02d}.srt").write_bytes(srt_bytes)
+        (tmp_path / f"E{n:02d}.mp4").write_bytes(f"v{n}".encode("ascii"))
+
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 测试番\nslug: test\ncredits:\n  auto_detect: false\nepisodes:\n"
+        "  - number: 1\n    srt: srt/E01.srt\n    video: E01.mp4\n"
+        "  - number: 2\n    srt: srt/E02.srt\n    video: E02.mp4\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+
+    probe_calls: list[int] = []
+    fp_map = {
+        1: _make_fp(1, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=1),
+        2: _make_fp(2, 1440.0, op=(25.0, 115.0), ed=(1300.0, 1390.0), bg_seed=2),
+    }
+
+    def spy_extract(ep, video, duration, *, ffmpeg_path):
+        probe_calls.append(ep)
+        return fp_map[ep]
+
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    monkeypatch.setattr(audio_themes, "extract_fingerprint", spy_extract)
+
+    # auto_detect=false 时不提取指纹、不写区间
+    cfg_off = load_project(yaml_path)
+    await run_pipeline(cfg_off, FakeProvider([]), only=["ingest"])
+    assert probe_calls == []
+    assert not (tmp_path / "meta").exists()
+
+    # 开启 auto_detect 并 --force 重跑 ingest：写回 project.yaml、更新切片并写入对白轨
+    yaml_path.write_text(
+        yaml_path.read_text(encoding="utf-8").replace("auto_detect: false", "auto_detect: true"),
+        encoding="utf-8",
+    )
+    cfg_on = load_project(yaml_path)
+    await run_pipeline(cfg_on, FakeProvider([]), only=["ingest"], force=True)
+    assert probe_calls == [1, 2]
+    reloaded = load_project(yaml_path)
+    assert all(ep.op_range is not None and ep.ed_range is not None for ep in reloaded.episodes)
+
+    # 再次无改动运行：ingest 已新鲜，不重复探测也不重跑
+    probe_calls.clear()
+    reporter = FakeReporter()
+    await run_pipeline(reloaded, FakeProvider([]), only=["ingest"], reporter=reporter)
+    assert probe_calls == []
+    assert ("stage_skip", "ingest") in reporter.calls

@@ -16,12 +16,12 @@ from ruamel.yaml.util import load_yaml_guess_indent
 
 from tenmin import atomic, config_slices
 from tenmin.character_graph.service import GraphPreparation, prepare_character_graph
-from tenmin.config import EpisodeConfig, ProjectConfig, _parse_project_yaml
+from tenmin.config import EpisodeConfig, ProjectConfig, _parse_project_yaml, load_project
 from tenmin.content_check.models import CheckOutcome, ContentCheckError
 from tenmin.content_check.service import check_video
 from tenmin.docgen.narration import render_narration
 from tenmin.docgen.table import render_table
-from tenmin.ingest.normalize import build_track
+from tenmin.ingest.normalize import build_track, credit_range_source
 from tenmin.ingest.ocr_correction import prepare_asr, select_corrected
 from tenmin.ingest.resolve import resolve_subtitle_source
 from tenmin.mask import DEFAULT_SIGMA, load_mask
@@ -994,9 +994,12 @@ def _write_back_episode(
         target["srt"] = entry.srt.as_posix()
     target["video"] = str(entry.video)
     if write_ranges:
-        # flow 序列写成 `op_range: [153.5, 224.7]`，跟手写的形状一致。
+        # flow 序列写成 `op_range: [153.5, 224.7]`，跟手写的形状一致；单侧写入时只写非空键。
         for key in ("op_range", "ed_range"):
-            value = CommentedSeq(list(getattr(entry, key)))
+            raw_range = getattr(entry, key)
+            if raw_range is None:
+                continue
+            value = CommentedSeq(list(raw_range))
             value.fa.set_flow_style()
             target[key] = value
     dump_round_trip(yaml_path, round_trip, data)
@@ -1005,10 +1008,12 @@ def _write_back_episode(
 def _write_credit_ranges(
     yaml_path: Path,
     number: int,
-    op_range: tuple[float, float],
-    ed_range: tuple[float, float],
+    op_range: tuple[float, float] | None,
+    ed_range: tuple[float, float] | None,
 ) -> bool:
-    """只给这一集补写 OP/ED 区间；磁盘上任一字段已填就不动，返回是否写入。"""
+    """只把非空的 OP/ED 区间补写进这一集；磁盘上任一字段已填或两侧都空就不动。"""
+    if op_range is None and ed_range is None:
+        return False
     round_trip, data = load_round_trip(yaml_path)
     episodes = data.get("episodes") if isinstance(data, dict) else None
     target = next(
@@ -1022,11 +1027,32 @@ def _write_credit_ranges(
     if target is None or target.get("op_range") is not None or target.get("ed_range") is not None:
         return False
     for key, value in (("op_range", op_range), ("ed_range", ed_range)):
+        if value is None:
+            continue
         seq = CommentedSeq(list(value))
         seq.fa.set_flow_style()
         target[key] = seq
     dump_round_trip(yaml_path, round_trip, data)
     return True
+
+
+def _short_error(error: BaseException) -> str:
+    return (str(error) or type(error).__name__).splitlines()[0]
+
+
+def _target_chapters_sufficient(chap: Any, overrides: dict[str, Path]) -> bool:
+    """判断单集未配截图的侧是否已由容器章节完整搞定（含完整编目确认的单侧缺席）。"""
+    op_done = (
+        "op" in overrides
+        or chap.op_range is not None
+        or (chap.ed_range is not None and chap.catalog_complete and "ed" not in overrides)
+    )
+    ed_done = (
+        "ed" in overrides
+        or chap.ed_range is not None
+        or (chap.op_range is not None and chap.catalog_complete and "op" not in overrides)
+    )
+    return op_done and ed_done
 
 
 def auto_fetch_glossary(cfg: ProjectConfig) -> tuple[ProjectConfig, list[str]]:
@@ -1055,62 +1081,273 @@ def auto_fetch_glossary(cfg: ProjectConfig) -> tuple[ProjectConfig, list[str]]:
 def auto_match_credits(
     cfg: ProjectConfig, numbers: Sequence[int]
 ) -> tuple[ProjectConfig, list[str]]:
-    """ingest 前按截图自动补 OP/ED 区间，写回 project.yaml 后返回重新读入的配置。
+    """在写配置切片前为无手填区间的目标集自动定位并写回 OP/ED 区间。
 
-    只处理有视频、两个区间都没手填、项目级默认也没填、且配了截图的集；
-    OP 与 ED 都识别成功才一起写（只写一半会关掉另一半的盲窗），否则警告并走原来的推断。
+    优先级：逐集手填 > 项目级 default_*_range > 手工参考截图 > 免截图自动检测（auto_detect）。
+    配了手工截图的侧若匹配失败，保留失败警告，不回落到免截图检测。
+    `meta/audio-themes/` 可跨全项目集读取指纹参与求解，但只写回本次运行的目标集 `numbers`。
     """
     from tenmin import importer
-    from tenmin.config import load_project
+    from tenmin.ingest import audio_themes
 
     credits = cfg.credits
     if credits.default_op_range is not None or credits.default_ed_range is not None:
         return cfg, []
-    refs = {
+
+    overrides = {
         side: cfg.root / path
         for side in ("op", "ed")
         if (path := getattr(credits, f"{side}_reference")) is not None
     }
-    if not refs:
+    need_auto = credits.auto_detect and len(overrides) < 2
+    if not overrides and not need_auto:
         return cfg, []
+
     wanted = set(numbers)
-    candidates = [
-        (ep.number, importer.Pair(video=cfg.video_path(ep), srt=cfg.video_path(ep)), ep)
+    targets = [
+        ep
         for ep in cfg.episodes
         if ep.number in wanted
         and ep.has_source
+        and ep.video is not None
         and ep.op_range is None
         and ep.ed_range is None
     ]
-    if not candidates:
+    video_episodes = [ep for ep in cfg.episodes if ep.has_source and ep.video is not None]
+    if not targets and not (need_auto and video_episodes):
         return cfg, []
-    hashes = importer.reference_hashes(cfg, refs)
-    results = importer.match_credits(cfg, candidates, hashes)
+
     warnings: list[str] = []
+    references: dict[str, int] = {}
+    if overrides and targets:
+        try:
+            references = importer.reference_hashes(cfg, overrides)
+        except FFmpegBinaryError:
+            raise
+        except (FFmpegError, FileNotFoundError, OSError, ValueError) as error:
+            warnings.append(f"OP/ED 参考截图读取失败，按未手填区间继续：{_short_error(error)}")
+            if not need_auto:
+                return cfg, warnings
+
+    av_matched: dict[int, tuple[importer.AvSide | None, importer.AvSide | None]] = {}
+    if references and targets:
+        candidates = [
+            (ep.number, importer.Pair(video=cfg.video_path(ep), srt=cfg.video_path(ep)), ep)
+            for ep in targets
+        ]
+        av_matched = importer.match_credits(cfg, candidates, references)
+
+    if not need_auto:
+        wrote = False
+        for ep in targets:
+            op_av, ed_av = av_matched.get(ep.number, (None, None))
+            op = importer.round_range(op_av.range) if op_av and op_av.range else None
+            ed = importer.round_range(ed_av.range) if ed_av and ed_av.range else None
+            if op is None or ed is None or op[1] > ed[0]:
+                reasons = [
+                    f"{label}：{side.reason}"
+                    for label, side in (("OP", op_av), ("ED", ed_av))
+                    if side is not None and side.reason
+                ]
+                detail = f"（{'；'.join(reasons)}）" if reasons else ""
+                warnings.append(
+                    f"E{ep.number:02d}：截图未能同时识别 OP 与 ED{detail}，本次按字幕推断"
+                )
+                continue
+            if _write_credit_ranges(cfg.config_path, ep.number, op, ed):
+                wrote = True
+                op_note = "（估计）" if op_av and op_av.estimated else ""
+                ed_note = "（估计）" if ed_av and ed_av.estimated else ""
+                print(
+                    f"E{ep.number:02d}：OP {op[0]:g}–{op[1]:g} 秒{op_note}／"
+                    f"ED {ed[0]:g}–{ed[1]:g} 秒{ed_note}，已写入 project.yaml"
+                )
+        if wrote:
+            cfg = load_project(cfg.config_path)
+        return cfg, warnings
+
+    video_by_ep: dict[int, Path | None] = {}
+    durations: dict[int, float | None] = {}
+    for ep in cfg.episodes:
+        if ep.video is None:
+            video_by_ep[ep.number] = None
+            durations[ep.number] = None
+            continue
+        vpath = cfg.video_path(ep)
+        video_by_ep[ep.number] = vpath
+        if vpath.is_file():
+            durations[ep.number] = _source_duration(cfg, ep)
+        else:
+            durations[ep.number] = None
+
+    chapters_by_ep: dict[int, audio_themes.ChapterResult] = {}
+    unreadable_containers: set[int] = set()
+    target_nums = {ep.number for ep in targets}
+    for ep in cfg.episodes:
+        vpath = video_by_ep.get(ep.number)
+        dur = durations.get(ep.number)
+        if vpath is None or not vpath.is_file() or dur is None:
+            continue
+        if ep.number not in target_nums:
+            cache_path = audio_themes.fingerprint_cache_path(cfg.root, ep.number)
+            if (
+                audio_themes.load_cached_fingerprint(
+                    cache_path, expected_episode=ep.number, video=vpath
+                )
+                is not None
+            ):
+                continue
+        try:
+            chapters_by_ep[ep.number] = audio_themes.probe_chapters(
+                vpath, dur, ffprobe_path=cfg.render.ffprobe_path
+            )
+        except FFmpegBinaryError:
+            raise
+        except (FFmpegError, OSError, ValueError):
+            unreadable_containers.add(ep.number)
+            continue
+
+    # 只要仍有目标集未能单靠章节搞定未配截图侧（或无目标集但需预热缓存），就汇总指纹做跨集求解
+    need_audio_solve = not targets or any(
+        not _target_chapters_sufficient(
+            chapters_by_ep.get(ep.number, audio_themes.ChapterResult(None, None, False)),
+            overrides,
+        )
+        for ep in targets
+    )
+    fingerprints: dict[int, audio_themes.EpisodeFingerprint] = {}
+    theme_solution = audio_themes.ThemeSolution(op_locked=False, ed_locked=False, ranges={})
+    if need_audio_solve:
+        sources = [
+            (
+                ep.number,
+                video_by_ep.get(ep.number),
+                None if ep.number in unreadable_containers else durations.get(ep.number),
+            )
+            for ep in cfg.episodes
+        ]
+        fingerprints, _ = audio_themes.collect_fingerprints(
+            cfg.root,
+            sources,
+            ffmpeg_path=cfg.render.ffmpeg_path,
+            persist=True,
+            warnings=warnings,
+        )
+        if targets:
+            theme_solution = audio_themes.solve_episode_themes(fingerprints)
+
+    both_themes_locked = theme_solution.op_locked and theme_solution.ed_locked
     wrote = False
-    for number, _, _ in candidates:
-        op_av, ed_av = results.get(number, (None, None))
-        op = importer.round_range(op_av.range) if op_av and op_av.range else None
-        ed = importer.round_range(ed_av.range) if ed_av and ed_av.range else None
-        if op is None or ed is None:
-            reasons = [
-                f"{label}：{side.reason}"
-                for label, side in (("OP", op_av), ("ED", ed_av))
-                if side is not None and side.reason
-            ]
-            detail = f"（{'；'.join(reasons)}）" if reasons else ""
+    for ep in targets:
+        dur = durations.get(ep.number)
+        if dur is None:
+            if references:
+                warnings.append(f"E{ep.number:02d} 片长未知，跳过 OP/ED 自动匹配")
+            continue
+        if {
+            credit_range_source(None, credits.default_op_range, dur),
+            credit_range_source(None, credits.default_ed_range, dur),
+        } != {"inferred"}:
+            continue
+
+        op_av, ed_av = av_matched.get(ep.number, (None, None))
+        chap = chapters_by_ep.get(
+            ep.number, audio_themes.ChapterResult(None, None, False)
+        )
+        theme_op, theme_ed = theme_solution.ranges.get(ep.number, (None, None))
+
+        # OP 侧按优先级选择：手工截图（含显式失败不回落） > 容器章节 > 跨集音频
+        op_failed_reason: str | None = None
+        op_src: str | None = None
+        if "op" in overrides:
+            op_val = op_av.range if op_av is not None else None
+            if op_val is None:
+                op_failed_reason = (
+                    op_av.reason
+                    if op_av is not None and op_av.reason
+                    else "OP 参考截图未命中"
+                )
+            else:
+                op_src = "截图+音频，估计" if op_av is not None and op_av.estimated else "截图+音频"
+            op_single_ok = False
+        elif chap.op_range is not None:
+            op_val = chap.op_range
+            op_src = "章节"
+            op_single_ok = chap.catalog_complete or both_themes_locked
+        else:
+            op_val = theme_op
+            op_src = "跨集音频" if theme_op is not None else None
+            op_single_ok = both_themes_locked or chap.catalog_complete
+
+        # ED 侧按优先级选择：手工截图（含显式失败不回落） > 容器章节 > 跨集音频
+        ed_failed_reason: str | None = None
+        ed_src: str | None = None
+        if "ed" in overrides:
+            ed_val = ed_av.range if ed_av is not None else None
+            if ed_val is None:
+                ed_failed_reason = (
+                    ed_av.reason
+                    if ed_av is not None and ed_av.reason
+                    else "ED 参考截图未命中"
+                )
+            else:
+                ed_src = "截图+音频，估计" if ed_av is not None and ed_av.estimated else "截图+音频"
+            ed_single_ok = False
+        elif chap.ed_range is not None:
+            ed_val = chap.ed_range
+            ed_src = "章节"
+            ed_single_ok = chap.catalog_complete or both_themes_locked
+        else:
+            ed_val = theme_ed
+            ed_src = "跨集音频" if theme_ed is not None else None
+            ed_single_ok = both_themes_locked or chap.catalog_complete
+
+        if op_failed_reason or ed_failed_reason:
+            reasons = [r for r in (op_failed_reason, ed_failed_reason) if r]
             warnings.append(
-                f"E{number:02d}：截图未能同时识别 OP 与 ED{detail}，本次按字幕推断"
+                f"E{ep.number:02d} OP/ED 未能都匹配（{'；'.join(reasons)}），保持未手填"
             )
             continue
-        if _write_credit_ranges(cfg.config_path, number, op, ed):
+
+        decision = audio_themes.decide_auto_write(
+            duration=dur,
+            op_range=op_val,
+            ed_range=ed_val,
+            op_confirmed_single=op_single_ok and "ed" not in overrides,
+            ed_confirmed_single=ed_single_ok and "op" not in overrides,
+        )
+        if decision is None:
+            if "op" in overrides or "ed" in overrides:
+                warnings.append(f"E{ep.number:02d} OP/ED 未能配齐写入条件，保持未手填")
+            elif len(fingerprints) >= 2:
+                if op_val is None and ed_val is None:
+                    print(f"E{ep.number:02d}：未检出共同主题曲，本次按字幕推断")
+                else:
+                    print(
+                        f"E{ep.number:02d}：仅检出单侧主题曲且尚未锁定双侧主曲，"
+                        "本次保持未手填并按字幕推断"
+                    )
+            continue
+
+        op_write, ed_write = decision
+        if _write_credit_ranges(cfg.config_path, ep.number, op_write, ed_write):
             wrote = True
-            op_note = "（估计）" if op_av.estimated else ""
-            ed_note = "（估计）" if ed_av.estimated else ""
-            print(
-                f"E{number:02d}：OP {op[0]:g}–{op[1]:g} 秒{op_note}／"
-                f"ED {ed[0]:g}–{ed[1]:g} 秒{ed_note}，已写入 project.yaml"
-            )
+            if op_write is not None and ed_write is not None:
+                print(
+                    f"E{ep.number:02d}：OP {op_write[0]:g}–{op_write[1]:g} 秒（{op_src}）／"
+                    f"ED {ed_write[0]:g}–{ed_write[1]:g} 秒（{ed_src}），已写入 project.yaml"
+                )
+            elif op_write is not None:
+                print(
+                    f"E{ep.number:02d}：OP {op_write[0]:g}–{op_write[1]:g} 秒"
+                    f"（{op_src}；ED 未检出共同主题曲），已写入 project.yaml"
+                )
+            elif ed_write is not None:
+                print(
+                    f"E{ep.number:02d}：ED {ed_write[0]:g}–{ed_write[1]:g} 秒"
+                    f"（{ed_src}；OP 未检出共同主题曲），已写入 project.yaml"
+                )
+
     if wrote:
         cfg = load_project(cfg.config_path)
     return cfg, warnings
@@ -1159,6 +1396,7 @@ def register_episode(
     video: Path,
     op_range: tuple[float, float] | None = None,
     ed_range: tuple[float, float] | None = None,
+    allow_single_range: bool = False,
 ) -> ProjectConfig:
     """把这一集登记进 project.yaml：SRT 拷进项目目录，视频只记路径不拷。
 
@@ -1190,17 +1428,19 @@ def register_episode(
     存量的相对路径（work/saijo/ 下 10 个已经拷好的 mp4）逐字节不变，video_path() 照旧按
     project.yaml 所在目录解析。
 
-    op_range / ed_range 是 `tenmin import` 用的推断建议，必须成对给：这两个字段直接
-    驱动 credits 识别窗，只写一半会把另一半的窗彻底关掉。只有这一集现有的 op_range 与
-    ed_range **都为空**时才写入；任一已有手填值时两个都不动，绝不覆盖人工配置。
+    op_range / ed_range 是 `tenmin import` 用的推断建议，默认必须成对给：这两个字段直接
+    驱动 credits 识别窗，只写一半会把另一半的窗彻底关掉；只有经完整章节编目或跨集双曲模板
+    确认另一侧确实缺席的特殊集，才显式传 `allow_single_range=True` 单侧写入。只有这一集
+    现有的 op_range 与 ed_range **都为空**时才写入；任一已有手填值时两个都不动，绝不覆盖人工配置。
     """
     # cfg 可能在载入后被人手改了文件；再次校验磁盘上的 YAML，避免拷好字幕
     # 才由 round-trip parser 报错，留下没有登记成功的 SRT。
     current = _parse_project_yaml(cfg.config_path)
     # 在拷贝字幕或改写配置之前检查输入，给出可读的错误并避免部分登记。
-    if (op_range is None) != (ed_range is None):
-        raise ValueError("op_range 与 ed_range 必须同时给出：只写一半会关掉另一半的识别窗")
-    if op_range is not None:
+    if not allow_single_range and (op_range is None) != (ed_range is None):
+        raise ValueError("op_range 与 ed_range 必须成对同时给出：只写一半会关掉另一半的识别窗")
+    has_ranges = op_range is not None or ed_range is not None
+    if has_ranges:
         # 跟加载 project.yaml 时同一套区间校验（起点 < 终点、不为负），抛 ValueError。
         EpisodeConfig(number=episode, op_range=op_range, ed_range=ed_range)
         # 建议区间的手填保护必须看磁盘上的最新条目，不能相信预览时的 cfg。
@@ -1227,7 +1467,7 @@ def register_episode(
         # 两个都空时才接受这次给的建议。
         existing.srt = relative_srt
         existing.video = video_source
-        if op_range is not None and existing.op_range is None and existing.ed_range is None:
+        if has_ranges and existing.op_range is None and existing.ed_range is None:
             existing.op_range = op_range
             existing.ed_range = ed_range
             write_ranges = True
@@ -1240,7 +1480,7 @@ def register_episode(
             op_range=op_range,
             ed_range=ed_range,
         )
-        write_ranges = op_range is not None
+        write_ranges = has_ranges
         cfg.episodes.append(entry)
 
     _write_back_episode(cfg.config_path, entry, write_ranges=write_ranges)
@@ -1589,6 +1829,30 @@ async def _drain_script_tasks(
         await asyncio.gather(*live, return_exceptions=True)
 
 
+def _ingest_already_fresh(cfg: ProjectConfig, active: Sequence[EpisodeConfig]) -> bool:
+    """检查 ingest 阶段在当前配置与输入下是否已处于新鲜完成态。
+
+    当 ingest 本次本就会跳过（全部对白轨已存在、配置切片未改动且输入未变新）时，
+    免截图自动检测不重复探测媒体，既避免升级后改写存量已完成集的配置，也避免空跑时启动 ffprobe。
+    """
+    paths = Paths(cfg.root)
+    numbers = [ep.number for ep in active]
+    outputs = [paths.dialogue(n) for n in numbers]
+    for ep in active:
+        sp = config_slices.slice_path(cfg.root, "ingest", ep.number)
+        if sp.is_file():
+            try:
+                if sp.read_text(encoding="utf-8") != config_slices.slice_payload(cfg, "ingest", ep):
+                    return False
+            except OSError:
+                return False
+    inputs = [
+        *_ingest_inputs(cfg),
+        *(config_slices.slice_path(cfg.root, "ingest", n) for n in numbers),
+    ]
+    return _is_fresh_stamped(outputs, inputs, config_slices.stamp_path(cfg.root, "ingest"))
+
+
 async def run_pipeline(
     cfg: ProjectConfig,
     provider: LLMProvider | None,
@@ -1660,8 +1924,18 @@ async def run_pipeline(
     if "ingest" in wanted:
         cfg, glossary_warnings = auto_fetch_glossary(cfg)
         warnings.extend(glossary_warnings)
-        cfg, match_warnings = auto_match_credits(cfg, target_numbers)
-        warnings.extend(match_warnings)
+        active = _active_episodes(cfg)
+        has_credit_refs = (
+            cfg.credits.op_reference is not None or cfg.credits.ed_reference is not None
+        )
+        if (
+            force
+            or cfg.ocr.ai_correct
+            or has_credit_refs
+            or not _ingest_already_fresh(cfg, active)
+        ):
+            cfg, match_warnings = auto_match_credits(cfg, target_numbers)
+            warnings.extend(match_warnings)
         paths = Paths(cfg.root)
         active = _active_episodes(cfg)
         numbers = [ep.number for ep in active]
