@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 import unicodedata
 from collections import Counter
@@ -19,7 +18,8 @@ import httpx
 from pydantic import BaseModel
 
 from tenmin.config import EpisodeConfig, ProjectConfig, load_project
-from tenmin.ingest import av_match
+from tenmin.ingest import audio_themes, av_match
+from tenmin.ingest.credits import round_range
 from tenmin.ingest.normalize import build_track, credit_range_source
 from tenmin.ingest.ocr_batch import VIDEO_SUFFIXES
 from tenmin.pipeline import _source_duration, register_episode
@@ -33,7 +33,12 @@ LANGUAGE_SUFFIXES = ("zh-Hans", "zh-Hant", "sc", "tc", "chs", "cht", "zh", "ja",
 _LANGUAGE_SEPARATORS = (".", "_")
 REFERENCE_SIDES = ("op", "ed")
 REFERENCE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg"})
-SOURCE_LABELS = {"av": "画面+音频", "subtitle": "字幕推断"}
+SOURCE_LABELS = {
+    "av": "画面+音频",
+    "chapter": "章节标记",
+    "audio": "跨集音频",
+    "subtitle": "字幕推断",
+}
 OP_SEARCH_SECONDS = 300
 ED_SEARCH_SECONDS = 180
 
@@ -290,17 +295,6 @@ async def resolve_ambiguous(
     return verdicts
 
 
-def round_range(value: tuple[float, float]) -> tuple[float, float] | None:
-    """起点和终点都向下取整到整秒（63.5 → 63，0.5 → 0）。
-
-    取整后 start >= end 返回 None：调用方把它当推断失败，不写入。
-    """
-    start, end = (float(math.floor(x)) for x in value)
-    if start >= end:
-        return None
-    return (start, end)
-
-
 @dataclass(frozen=True)
 class AvSide:
     """一侧的画面+音频识别结果；range 为空表示识别失败，不能回落到字幕。"""
@@ -309,6 +303,15 @@ class AvSide:
     distance: int | None = None
     reason: str | None = None
     estimated: bool = False
+
+
+@dataclass(frozen=True)
+class AutoSide:
+    """免参考图自动检测（容器章节或跨集音频）的单侧结果。"""
+
+    range: tuple[float, float] | None
+    source: str
+    confirmed_single: bool = False
 
 
 def reference_hashes(cfg: ProjectConfig, references: dict[str, Path]) -> dict[str, int]:
@@ -546,14 +549,14 @@ class RangePreview:
     """一集的区间预览。
 
     op_range / ed_range 是按侧选择的识别值（已有手填/项目默认时用 build_track 原值）；
-    write 是确认后要写进 project.yaml 的那一对（已取整），None 表示一个都不写，
-    note 说明为什么不写。
+    write 是确认后要写进 project.yaml 的那一对（已取整，特殊集允许单侧非空），
+    None 表示一个都不写，note 说明为什么不写。
     """
 
     duration: float | None
     op_range: tuple[float, float] | None
     ed_range: tuple[float, float] | None
-    write: tuple[tuple[float, float], tuple[float, float]] | None
+    write: tuple[tuple[float, float] | None, tuple[float, float] | None] | None
     note: str | None = None
     op_source: str | None = None
     ed_source: str | None = None
@@ -561,6 +564,9 @@ class RangePreview:
     ed_distance: int | None = None
     op_length_estimated: bool = False
     ed_length_estimated: bool = False
+
+
+_UNSET = object()
 
 
 def infer_ranges(
@@ -572,6 +578,9 @@ def infer_ranges(
     existing: EpisodeConfig | None = None,
     op_av: AvSide | None = None,
     ed_av: AvSide | None = None,
+    op_auto: AutoSide | None = None,
+    ed_auto: AutoSide | None = None,
+    duration: float | None | object = _UNSET,
 ) -> RangePreview:
     """用 ingest 同一套 build_track 推断这一集的 OP/ED，并决定写不写。
 
@@ -579,14 +588,20 @@ def infer_ranges(
     其余探测失败降级为 None —— 此时 build_track 会退化到字幕末尾，ED 口径不可信，
     所以不写。existing 是预填条目：把它已有的区间原样喂给 build_track，预览才跟
     之后真正的 ingest 一致。
-    提供 AvSide 的侧使用其结果，识别失败也不回落到字幕；其余侧用字幕推断。
+    提供 AvSide 的侧使用其结果，识别失败也不回落到自动检测或字幕；未配截图侧依次采用
+    AutoSide（容器章节或跨集音频）或回退字幕推断。
 
     写入规则（OP/ED 两个字段直接驱动 credits 识别窗，只写一半会把另一半的窗关掉）：
     已有任一手填值 → 不写；片长未知 → 不写；项目级默认区间在这一集生效 → 不写
-    （那不是推断值，钉成逐集值只会让项目默认以后改不动这一集）；OP 或 ED 任一推不出
-    → 都不写；取整后任一区间无效 → 都不写。
+    （那不是推断值，钉成逐集值只会让项目默认以后改不动这一集）；常规情况下 OP 与 ED
+    都识别成功且取整后有效才成对写入，仅在另一侧经完整章节编目或全项目双曲模板确认缺席
+    时才受控单侧写入。
     """
-    duration = _source_duration(cfg, EpisodeConfig(number=number, video=Path(video).resolve()))
+    resolved_duration: float | None = (
+        _source_duration(cfg, EpisodeConfig(number=number, video=Path(video).resolve()))
+        if duration is _UNSET
+        else duration  # type: ignore[assignment]
+    )
     manual_op = existing.op_range if existing is not None else None
     manual_ed = existing.ed_range if existing is not None else None
     track = build_track(
@@ -598,7 +613,7 @@ def infer_ranges(
         show_title=cfg.show,
         op_range=manual_op,
         ed_range=manual_ed,
-        duration=duration,
+        duration=resolved_duration,
         ingest=cfg.ingest,
         credits=cfg.credits,
     )
@@ -611,7 +626,7 @@ def infer_ranges(
 
     def preview(write=None, note=None) -> RangePreview:
         return RangePreview(
-            duration=duration,
+            duration=resolved_duration,
             op_range=op_range,
             ed_range=ed_range,
             write=write,
@@ -632,17 +647,76 @@ def infer_ranges(
     }
     if sources != {"inferred"}:
         return preview(note="项目级默认区间生效，不写逐集区间")
-    op_range = op_av.range if op_av is not None else track.op_range
-    ed_range = ed_av.range if ed_av is not None else track.ed_range
-    op_source = "av" if op_av is not None else "subtitle"
-    ed_source = "av" if ed_av is not None else "subtitle"
-    op_distance = op_av.distance if op_av is not None else None
-    ed_distance = ed_av.distance if ed_av is not None else None
-    op_length_estimated = op_av.estimated if op_av is not None else False
-    ed_length_estimated = ed_av.estimated if ed_av is not None else False
-    if duration is None:
+
+    if op_av is not None:
+        op_range = op_av.range
+        op_source = "av"
+        op_distance = op_av.distance
+        op_length_estimated = op_av.estimated
+        op_single_ok = (
+            op_av.range is not None
+            and ed_av is None
+            and ed_auto is not None
+            and ed_auto.range is None
+            and ed_auto.confirmed_single
+        )
+    elif op_auto is not None and op_auto.range is not None:
+        op_range = op_auto.range
+        op_source = op_auto.source
+        op_single_ok = op_auto.confirmed_single or (
+            ed_auto is not None and ed_auto.range is None and ed_auto.confirmed_single
+        )
+    elif op_auto is not None and op_auto.confirmed_single:
+        op_range = None
+        op_source = op_auto.source
+        op_single_ok = False
+    elif ed_auto is not None and ed_auto.range is not None and ed_auto.confirmed_single:
+        op_range = None
+        op_source = ed_auto.source
+        op_single_ok = False
+    else:
+        op_range = track.op_range
+        op_source = "subtitle"
+        op_single_ok = False
+
+    if ed_av is not None:
+        ed_range = ed_av.range
+        ed_source = "av"
+        ed_distance = ed_av.distance
+        ed_length_estimated = ed_av.estimated
+        ed_single_ok = (
+            ed_av.range is not None
+            and op_av is None
+            and op_auto is not None
+            and op_auto.range is None
+            and op_auto.confirmed_single
+        )
+    elif ed_auto is not None and ed_auto.range is not None:
+        ed_range = ed_auto.range
+        ed_source = ed_auto.source
+        ed_single_ok = ed_auto.confirmed_single or (
+            op_auto is not None and op_auto.range is None and op_auto.confirmed_single
+        )
+    elif ed_auto is not None and ed_auto.confirmed_single:
+        ed_range = None
+        ed_source = ed_auto.source
+        ed_single_ok = False
+    elif op_auto is not None and op_auto.range is not None and op_auto.confirmed_single:
+        ed_range = None
+        ed_source = op_auto.source
+        ed_single_ok = False
+    else:
+        ed_range = track.ed_range
+        ed_source = "subtitle"
+        ed_single_ok = False
+
+    if resolved_duration is None:
         return preview(note="片长未知，不写区间")
-    if op_range is None or ed_range is None:
+
+    av_failed = (op_av is not None and op_av.range is None) or (
+        ed_av is not None and ed_av.range is None
+    )
+    if av_failed:
         note = "OP 与 ED 未能都识别，两个都不写"
         reasons = [
             side.reason
@@ -652,11 +726,38 @@ def infer_ranges(
         if reasons:
             note += "（" + "；".join(reasons) + "）"
         return preview(note=note)
-    op = round_range(op_range)
-    ed = round_range(ed_range)
-    if op is None or ed is None:
+
+    if op_range is not None and ed_range is not None:
+        op = round_range(op_range)
+        ed = round_range(ed_range)
+        if op is None or ed is None or op[1] > ed[0]:
+            return preview(note="取整到整秒后区间无效，两个都不写")
+        return preview(write=(op, ed))
+
+    if (op_range is not None and round_range(op_range) is None) or (
+        ed_range is not None and round_range(ed_range) is None
+    ):
         return preview(note="取整到整秒后区间无效，两个都不写")
-    return preview(write=(op, ed))
+
+    decision = audio_themes.decide_auto_write(
+        duration=resolved_duration,
+        op_range=op_range,
+        ed_range=ed_range,
+        op_confirmed_single=op_single_ok and ed_av is None,
+        ed_confirmed_single=ed_single_ok and op_av is None,
+    )
+    if decision is not None:
+        return preview(write=decision)
+    if (
+        op_auto is not None
+        and ed_auto is not None
+        and op_auto.confirmed_single
+        and ed_auto.confirmed_single
+        and op_range is None
+        and ed_range is None
+    ):
+        return preview(note="OP 与 ED 未能都识别，两个都不写（未检出共同主题曲）")
+    return preview(note="OP 与 ED 未能都识别，两个都不写")
 
 
 @dataclass(frozen=True)
@@ -691,6 +792,7 @@ class ImportPlan:
     unpaired_videos: list[Path] = field(default_factory=list)
     unpaired_srts: list[Path] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    pending_fingerprints: list[audio_themes.EpisodeFingerprint] = field(default_factory=list)
 
 
 # LLM 兜底调用失败的形态：LLMError（RuntimeError 子类）、没被包装的 httpx 传输异常、
@@ -753,6 +855,132 @@ async def _llm_numbers(
     return numbered
 
 
+def _auto_detect_sides(
+    cfg: ProjectConfig,
+    candidates: Sequence[tuple[int, Pair, EpisodeConfig | None]],
+    references: dict[str, int],
+) -> tuple[
+    dict[int, tuple[AutoSide | None, AutoSide | None]],
+    list[audio_themes.EpisodeFingerprint],
+    dict[int, float | None],
+]:
+    """对存在未配参考截图侧且无手填/项目默认覆盖的候选集执行免截图自动检测（零磁盘写入）。"""
+    if not cfg.credits.auto_detect or len(references) >= 2 or not candidates:
+        return {}, [], {}
+
+    cand_videos: dict[int, Path] = {}
+    cand_durations: dict[int, float | None] = {}
+    auto_targets: list[tuple[int, Path, float]] = []
+    for number, pair, existing in candidates:
+        video_path = pair.video.resolve()
+        cand_videos[number] = video_path
+        if existing is not None and (existing.op_range is not None or existing.ed_range is not None):
+            continue
+        dur = _source_duration(cfg, EpisodeConfig(number=number, video=video_path))
+        cand_durations[number] = dur
+        if dur is None:
+            continue
+        if {
+            credit_range_source(None, cfg.credits.default_op_range, dur),
+            credit_range_source(None, cfg.credits.default_ed_range, dur),
+        } != {"inferred"}:
+            continue
+        auto_targets.append((number, video_path, dur))
+
+    if not auto_targets:
+        return {}, [], cand_durations
+
+    chapters_by_ep: dict[int, audio_themes.ChapterResult] = {}
+    for number, video_path, dur in auto_targets:
+        if not video_path.is_file():
+            continue
+        try:
+            chapters_by_ep[number] = audio_themes.probe_chapters(
+                video_path, dur, ffprobe_path=cfg.render.ffprobe_path
+            )
+        except FFmpegBinaryError:
+            raise
+        except (FFmpegError, OSError, ValueError):
+            continue
+
+    fp_sources: list[tuple[int, Path | None, float | None]] = []
+    for ep in cfg.episodes:
+        if ep.number in cand_videos:
+            continue
+        if ep.video is None:
+            fp_sources.append((ep.number, None, None))
+            continue
+        vpath = cfg.video_path(ep)
+        ep_dur = _source_duration(cfg, ep) if vpath.is_file() else None
+        fp_sources.append((ep.number, vpath, ep_dur))
+    for number, _, _ in candidates:
+        if number not in cand_durations:
+            cand_durations[number] = _source_duration(
+                cfg, EpisodeConfig(number=number, video=cand_videos[number])
+            )
+        fp_sources.append((number, cand_videos[number], cand_durations[number]))
+
+    fingerprints, newly_extracted = audio_themes.collect_fingerprints(
+        cfg.root,
+        fp_sources,
+        ffmpeg_path=cfg.render.ffmpeg_path,
+        persist=False,
+        warnings=None,
+    )
+    theme_solution = audio_themes.solve_episode_themes(fingerprints)
+    both_themes_locked = theme_solution.op_locked and theme_solution.ed_locked
+
+    sides: dict[int, tuple[AutoSide | None, AutoSide | None]] = {}
+    for number, _, _ in auto_targets:
+        chap = chapters_by_ep.get(number, audio_themes.ChapterResult(None, None, False))
+        theme_op, theme_ed = theme_solution.ranges.get(number, (None, None))
+        ep_themes_locked = both_themes_locked and number in fingerprints
+
+        op_auto: AutoSide | None = None
+        if "op" not in references:
+            if chap.op_range is not None:
+                op_auto = AutoSide(
+                    range=chap.op_range,
+                    source="chapter",
+                    confirmed_single=chap.catalog_complete or ep_themes_locked,
+                )
+            elif theme_op is not None:
+                op_auto = AutoSide(
+                    range=theme_op,
+                    source="audio",
+                    confirmed_single=ep_themes_locked
+                    or (chap.catalog_complete and chap.ed_range is None),
+                )
+            elif chap.catalog_complete:
+                op_auto = AutoSide(range=None, source="chapter", confirmed_single=True)
+            elif ep_themes_locked:
+                op_auto = AutoSide(range=None, source="audio", confirmed_single=True)
+
+        ed_auto: AutoSide | None = None
+        if "ed" not in references:
+            if chap.ed_range is not None:
+                ed_auto = AutoSide(
+                    range=chap.ed_range,
+                    source="chapter",
+                    confirmed_single=chap.catalog_complete or ep_themes_locked,
+                )
+            elif theme_ed is not None:
+                ed_auto = AutoSide(
+                    range=theme_ed,
+                    source="audio",
+                    confirmed_single=ep_themes_locked
+                    or (chap.catalog_complete and chap.op_range is None),
+                )
+            elif chap.catalog_complete:
+                ed_auto = AutoSide(range=None, source="chapter", confirmed_single=True)
+            elif ep_themes_locked:
+                ed_auto = AutoSide(range=None, source="audio", confirmed_single=True)
+
+        sides[number] = (op_auto, ed_auto)
+
+    return sides, newly_extracted, cand_durations
+
+
 async def build_import_plan(
     cfg: ProjectConfig,
     video_dir: Path,
@@ -804,8 +1032,11 @@ async def build_import_plan(
             continue
         candidates.append((number, pair, existing))
     matched = match_credits(cfg, candidates, references)
+    auto_sides, newly_extracted, cand_durations = _auto_detect_sides(cfg, candidates, references)
     for number, pair, existing in candidates:
         op_av, ed_av = matched.get(number, (None, None))
+        op_auto, ed_auto = auto_sides.get(number, (None, None))
+        cached_dur = cand_durations.get(number, _UNSET)
         try:
             ranges = infer_ranges(
                 cfg,
@@ -815,6 +1046,9 @@ async def build_import_plan(
                 existing=existing,
                 op_av=op_av,
                 ed_av=ed_av,
+                op_auto=op_auto,
+                ed_auto=ed_auto,
+                duration=cached_dur,
             )
         except (ValueError, OSError) as error:
             plan.failed.append(Skipped(pair.video, f"字幕读不出来：{_describe(error)}"))
@@ -822,6 +1056,13 @@ async def build_import_plan(
         plan.items.append(
             ImportItem(number=number, pair=pair, prefilled=existing is not None, ranges=ranges)
         )
+    imported_numbers = {item.number for item in plan.items}
+    persistable = imported_numbers | {ep.number for ep in cfg.episodes if ep.has_source}
+    plan.pending_fingerprints = (
+        [fp for fp in newly_extracted if fp.episode in persistable]
+        if imported_numbers
+        else []
+    )
     return plan
 
 
@@ -844,6 +1085,13 @@ def apply_import_plan(cfg: ProjectConfig, plan: ImportPlan) -> ProjectConfig:
             raise FileNotFoundError(f"找不到要导入的来源文件：{video}")
         if srt is not None and not srt.is_file():
             raise FileNotFoundError(f"找不到要导入的来源文件：{srt}")
+    if plan.items:
+        valid_numbers = {item.number for item in plan.items} | {
+            ep.number for ep in cfg.episodes if ep.has_source
+        }
+        for fp in plan.pending_fingerprints:
+            if fp.episode in valid_numbers:
+                audio_themes.save_fingerprint(cfg.root, fp)
     for item in plan.items:
         op_range, ed_range = item.ranges.write if item.ranges.write is not None else (None, None)
         cfg = register_episode(
@@ -853,6 +1101,7 @@ def apply_import_plan(cfg: ProjectConfig, plan: ImportPlan) -> ProjectConfig:
             video=item.pair.video,
             op_range=op_range,
             ed_range=ed_range,
+            allow_single_range=item.ranges.write is not None,
         )
     return cfg
 
@@ -900,7 +1149,16 @@ def render_preview(plan: ImportPlan, *, op_length: float = 90.0) -> list[str]:
             lines.append("       ED 终点由跨集音频测得")
         if ranges.write is not None:
             op, ed = ranges.write
-            lines.append(f"       将写入区间：op_range {list(op)}，ed_range {list(ed)}")
+            if op is not None and ed is not None:
+                lines.append(f"       将写入区间：op_range {list(op)}，ed_range {list(ed)}")
+            elif op is not None:
+                lines.append(
+                    f"       将写入单侧区间：op_range {list(op)}（本集未检出共同 ED，ed_range 保持为空）"
+                )
+            elif ed is not None:
+                lines.append(
+                    f"       将写入单侧区间：ed_range {list(ed)}（本集未检出共同 OP，op_range 保持为空）"
+                )
         else:
             lines.append(f"       不写区间：{ranges.note}")
         if item.pair.ignored_srts:

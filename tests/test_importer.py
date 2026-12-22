@@ -1024,6 +1024,7 @@ def av_season(tmp_path, golden_srt_path, monkeypatch, fixed_duration):
     """只替换媒体 IO；画面搜索与音频包络、长度、中位数计算都用真实实现。"""
     cfg = _project(tmp_path)
     cfg.render.ffmpeg_path = "custom-ffmpeg"
+    cfg.credits.auto_detect = False
     season = _season(tmp_path, golden_srt_path, ["Show E01", "Show E02", "Show E03"])
     for side in ("op", "ed"):
         _touch(season / f"{side}.png")
@@ -1516,3 +1517,323 @@ async def test_av_empty_search_window_fails_without_subtitle_fallback(av_season)
         assert "OP 搜索窗内没有画面" in item.ranges.note
         assert "ED 搜索窗内没有画面" in item.ranges.note
     assert av_season[2]["reads"] == []
+
+
+@pytest.mark.asyncio
+async def test_import_auto_detect_dry_run_writes_nothing_and_apply_saves_fingerprints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tenmin.ingest import audio_themes
+    from tests.test_audio_themes import _make_fp
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    yaml_path = proj_dir / "project.yaml"
+    yaml_path.write_text("show: 测试番\nslug: test-show\nepisodes: []\n", encoding="utf-8")
+
+    in_dir = tmp_path / "incoming"
+    in_dir.mkdir()
+    for ep in (1, 2):
+        (in_dir / f"Show - E{ep:02d}.mp4").write_bytes(f"v{ep}".encode())
+        (in_dir / f"Show - E{ep:02d}.srt").write_text(
+            "1\n00:03:00,000 --> 00:03:05,000\n普通台词\n", encoding="utf-8"
+        )
+
+    fp_map = {
+        1: _make_fp(1, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=1),
+        2: _make_fp(2, 1440.0, op=(25.0, 115.0), ed=(1300.0, 1390.0), bg_seed=2),
+    }
+    monkeypatch.setattr("tenmin.importer._source_duration", lambda cfg, ep: 1440.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: fp_map[ep],
+    )
+
+    cfg = load_project(yaml_path)
+    plan = await build_import_plan(
+        cfg, in_dir, provider_factory=lambda: pytest.fail("should not call LLM")
+    )
+
+    # 预览阶段（对应 --dry-run 或用户确认前）绝不在磁盘创建 meta/audio-themes
+    assert not (proj_dir / "meta").exists()
+    assert plan.warnings == []
+    assert len(plan.pending_fingerprints) == 2
+    assert len(plan.items) == 2
+    assert plan.items[0].ranges.op_source == "audio"
+    assert plan.items[0].ranges.ed_source == "audio"
+    assert plan.items[0].ranges.write is not None
+
+    preview_text = "\n".join(render_preview(plan))
+    assert "跨集音频" in preview_text
+
+    # 确认导入后：指纹写入 meta/audio-themes/，且区间写入 project.yaml
+    updated = apply_import_plan(cfg, plan)
+    assert (proj_dir / "meta" / "audio-themes" / "E01.json").is_file()
+    assert (proj_dir / "meta" / "audio-themes" / "E02.json").is_file()
+    ep1 = next(e for e in updated.episodes if e.number == 1)
+    ep2 = next(e for e in updated.episodes if e.number == 2)
+    assert ep1.op_range is not None
+    assert ep2.ed_range is not None
+
+
+@pytest.mark.asyncio
+async def test_import_auto_detect_confirmed_single_side_preview_and_apply(
+    tmp_path: Path, golden_srt_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tenmin.ingest import audio_themes
+    from tests.test_audio_themes import _make_fp
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    yaml_path = proj_dir / "project.yaml"
+    yaml_path.write_text("show: 才女的侍从\nslug: test-show\nepisodes: []\n", encoding="utf-8")
+
+    in_dir = tmp_path / "incoming"
+    in_dir.mkdir()
+    # 使用带 OP/ED 线索的真实结构 SRT，验证确认缺席的一侧保持 None 而不回退到字幕推断
+    srt_bytes = golden_srt_path.read_bytes()
+    for ep in (1, 2, 3, 4):
+        (in_dir / f"Show - E{ep:02d}.mp4").write_bytes(f"v{ep}".encode())
+        (in_dir / f"Show - E{ep:02d}.srt").write_bytes(srt_bytes)
+
+    # E01/E02 同时锁定 OP 和 ED；E03 有常规 OP、无常规 ED；E04 无常规 OP、有常规 ED
+    fp_map = {
+        1: _make_fp(1, 1420.0, op=(10.5, 100.5), ed=(1310.5, 1400.5), bg_seed=1),
+        2: _make_fp(2, 1420.0, op=(10.5, 100.5), ed=(1310.5, 1400.5), bg_seed=2),
+        3: _make_fp(3, 1420.0, op=(10.5, 100.5), ed=None, bg_seed=3),
+        4: _make_fp(4, 1420.0, op=None, ed=(1310.5, 1400.5), bg_seed=4),
+    }
+    monkeypatch.setattr("tenmin.importer._source_duration", lambda cfg, ep: 1420.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: fp_map[ep],
+    )
+
+    cfg = load_project(yaml_path)
+    plan = await build_import_plan(
+        cfg, in_dir, provider_factory=lambda: pytest.fail("should not call LLM")
+    )
+    item3 = next(item for item in plan.items if item.number == 3)
+    assert item3.ranges.op_source == "audio"
+    assert item3.ranges.ed_source == "audio"
+    assert item3.ranges.ed_range is None
+    assert item3.ranges.write is not None
+    assert item3.ranges.write[0] is not None
+    assert item3.ranges.write[1] is None
+
+    item4 = next(item for item in plan.items if item.number == 4)
+    assert item4.ranges.op_source == "audio"
+    assert item4.ranges.ed_source == "audio"
+    assert item4.ranges.op_range is None
+    assert item4.ranges.write is not None
+    assert item4.ranges.write[0] is None
+    assert item4.ranges.write[1] is not None
+
+    preview_lines = render_preview(plan)
+    preview_text = "\n".join(preview_lines)
+    assert "ED：未识别（跨集音频）" in preview_text
+    assert "OP：未识别（跨集音频）" in preview_text
+    op3 = list(item3.ranges.write[0])
+    ed4 = list(item4.ranges.write[1])
+    assert f"       将写入单侧区间：op_range {op3}（本集未检出共同 ED，ed_range 保持为空）" in preview_lines
+    assert f"       将写入单侧区间：ed_range {ed4}（本集未检出共同 OP，op_range 保持为空）" in preview_lines
+
+    updated = apply_import_plan(cfg, plan)
+    ep3 = next(e for e in updated.episodes if e.number == 3)
+    ep4 = next(e for e in updated.episodes if e.number == 4)
+    assert ep3.op_range is not None
+    assert ep3.ed_range is None
+    assert ep4.op_range is None
+    assert ep4.ed_range is not None
+
+
+@pytest.mark.asyncio
+async def test_import_auto_detect_chapters_reference_gating_hybrid_and_foreign_episode(
+    tmp_path: Path, golden_srt_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tenmin.ingest import audio_themes
+    from tests.test_audio_themes import _make_fp
+
+    srt_bytes = golden_srt_path.read_bytes()
+    monkeypatch.setattr("tenmin.importer._source_duration", lambda cfg, ep: 1420.0)
+
+    # 1. 单集完整容器章节编目（有 OP、确认无 ED）→ 直接单侧写入并标「章节标记」
+    proj_chap = tmp_path / "proj_chap"
+    proj_chap.mkdir()
+    yaml_chap = proj_chap / "project.yaml"
+    yaml_chap.write_text("show: 才女的侍从\nslug: chap\nepisodes: []\n", encoding="utf-8")
+    dir_chap = tmp_path / "in_chap"
+    dir_chap.mkdir()
+    (dir_chap / "Show E01.mkv").write_bytes(b"v1")
+    (dir_chap / "Show E01.srt").write_bytes(srt_bytes)
+
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(
+            op_range=(20.4, 110.8), ed_range=None, catalog_complete=True
+        ),
+    )
+    monkeypatch.setattr(
+        audio_themes, "extract_fingerprint", lambda ep, video, duration, *, ffmpeg_path: None
+    )
+    plan_chap = await build_import_plan(
+        load_project(yaml_chap), dir_chap, provider_factory=_no_llm
+    )
+    assert plan_chap.items[0].ranges.op_source == "chapter"
+    assert plan_chap.items[0].ranges.ed_source == "chapter"
+    assert plan_chap.items[0].ranges.ed_range is None
+    assert plan_chap.items[0].ranges.write == ((20.0, 110.0), None)
+    assert "章节标记" in "\n".join(render_preview(plan_chap))
+
+    # 2. 目录已发现双侧手工截图（op.png + ed.png）或 auto_detect=False 或项目默认生效 → 跳过自动探测
+    probed: list[Path] = []
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: (
+            probed.append(video) or audio_themes.ChapterResult(None, None, False)
+        ),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: pytest.fail("should not extract fingerprints"),
+    )
+    # 2a. auto_detect = false
+    yaml_off = tmp_path / "proj_off" / "project.yaml"
+    yaml_off.parent.mkdir()
+    yaml_off.write_text(
+        "show: 才女的侍从\nslug: off-proj\ncredits:\n  auto_detect: false\nepisodes: []\n",
+        encoding="utf-8",
+    )
+    await build_import_plan(load_project(yaml_off), dir_chap, provider_factory=_no_llm)
+    assert probed == []
+
+    # 2b. default_op_range 生效
+    yaml_def = tmp_path / "proj_def" / "project.yaml"
+    yaml_def.parent.mkdir()
+    yaml_def.write_text(
+        "show: 才女的侍从\nslug: def\ncredits:\n  default_op_range: [10, 100]\nepisodes: []\n",
+        encoding="utf-8",
+    )
+    await build_import_plan(load_project(yaml_def), dir_chap, provider_factory=_no_llm)
+    assert probed == []
+
+    # 2c. 目录发现双侧参考截图 op.png + ed.png
+    dir_both_refs = tmp_path / "in_both_refs"
+    dir_both_refs.mkdir()
+    (dir_both_refs / "Show E01.mkv").write_bytes(b"v1")
+    (dir_both_refs / "Show E01.srt").write_bytes(srt_bytes)
+    (dir_both_refs / "op.png").write_bytes(b"img")
+    (dir_both_refs / "ed.png").write_bytes(b"img")
+    monkeypatch.setattr(av_match, "image_hash", lambda path, *, ffmpeg_path: 0)
+    monkeypatch.setattr(
+        av_match,
+        "locate",
+        lambda video, ref, *, start, end, ffmpeg_path: av_match.Match(time=start + 10.0, distance=0),
+    )
+    await build_import_plan(load_project(yaml_chap), dir_both_refs, provider_factory=_no_llm)
+    assert probed == []
+
+    # 3. 单侧手工截图（目录仅有 op.png）+ 跨集音频确认缺席 / 异片混入防护 / 章节探测报错回落音频
+    proj_hyb = tmp_path / "proj_hyb"
+    proj_hyb.mkdir()
+    # 预先在 meta/audio-themes/ 放入已删源片历史集 E01、E02 的双曲锁定缓存
+    audio_themes.save_fingerprint(
+        proj_hyb, _make_fp(1, 1420.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=1)
+    )
+    audio_themes.save_fingerprint(
+        proj_hyb, _make_fp(2, 1420.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=2)
+    )
+    yaml_hyb = proj_hyb / "project.yaml"
+    yaml_hyb.write_text("show: 才女的侍从\nslug: hyb\nepisodes: []\n", encoding="utf-8")
+
+    dir_hyb = tmp_path / "in_hyb"
+    dir_hyb.mkdir()
+    for ep in (3, 4):
+        (dir_hyb / f"Show E{ep:02d}.mkv").write_bytes(f"v{ep}".encode())
+        (dir_hyb / f"Show E{ep:02d}.srt").write_bytes(srt_bytes)
+    (dir_hyb / "op.png").write_bytes(b"img")
+
+    fp_hyb = {
+        3: _make_fp(3, 1420.0, op=(10.0, 100.0), ed=None, bg_seed=3),
+        4: _make_fp(4, 1420.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=4),
+    }
+
+    def fail_chapters(video, duration, *, ffprobe_path):
+        raise FFmpegError("bad chapter table")
+
+    def locate_op(video, ref, *, start, end, ffmpeg_path):
+        ep = parse_episode_number(video.stem)
+        if ep == 4:
+            return av_match.Match(time=12.0, distance=25)  # 截图未命中，不能回落音频或字幕
+        return av_match.Match(time=12.5, distance=2)
+
+    monkeypatch.setattr(audio_themes, "probe_chapters", fail_chapters)
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: fp_hyb[ep],
+    )
+    monkeypatch.setattr(av_match, "locate", locate_op)
+
+    plan_hyb = await build_import_plan(load_project(yaml_hyb), dir_hyb, provider_factory=_no_llm)
+    by_ep = {item.number: item for item in plan_hyb.items}
+    # E03：OP 截图命中 + 跨集音频确认本集无 ED → 单写 OP
+    assert by_ep[3].ranges.op_source == "av"
+    assert by_ep[3].ranges.ed_source == "audio"
+    assert by_ep[3].ranges.write == ((12.0, 102.0), None)
+    # E04：OP 截图失败 → 即使 ED 跨集音频命中也绝不回落或单写 ED
+    assert by_ep[4].ranges.op_source == "av"
+    assert by_ep[4].ranges.op_range is None
+    assert by_ep[4].ranges.write is None
+    assert "OP 画面对不上" in (by_ep[4].ranges.note or "")
+
+    # 4. 无截图场景下的异片混入（E05 与已锁双曲完全无关）→ 两侧均保持 None、不写区间且不回退字幕
+    (dir_hyb / "op.png").unlink()
+    for ep in (3, 4):
+        (dir_hyb / f"Show E{ep:02d}.mkv").unlink()
+        (dir_hyb / f"Show E{ep:02d}.srt").unlink()
+    (dir_hyb / "Show E05.mkv").write_bytes(b"v5")
+    (dir_hyb / "Show E05.srt").write_bytes(srt_bytes)
+    fp_hyb[5] = _make_fp(
+        5, 1420.0, op=(40.0, 130.0), ed=(1300.0, 1390.0), bg_seed=5, op_seed=9991, ed_seed=9992
+    )
+    plan_foreign = await build_import_plan(
+        load_project(yaml_hyb), dir_hyb, provider_factory=_no_llm
+    )
+    assert plan_foreign.items[0].ranges.op_range is None
+    assert plan_foreign.items[0].ranges.ed_range is None
+    assert plan_foreign.items[0].ranges.write is None
+    assert "未检出共同主题曲" in (plan_foreign.items[0].ranges.note or "")
+
+    # 5. probe_chapters 抛出 FFmpegBinaryError 必须原样外抛
+    def missing_ffprobe(video, duration, *, ffprobe_path):
+        raise FFmpegBinaryError("找不到 ffprobe")
+
+    monkeypatch.setattr(audio_themes, "probe_chapters", missing_ffprobe)
+    with pytest.raises(FFmpegBinaryError, match="找不到 ffprobe"):
+        await build_import_plan(load_project(yaml_hyb), dir_hyb, provider_factory=_no_llm)
+
+
+def test_auto_side_is_frozen_and_round_range_reexported():
+    from tenmin.ingest import credits
+
+    assert importer.round_range is credits.round_range
+    side = importer.AutoSide((10.0, 100.0), "chapter")
+    assert side.confirmed_single is False
+    with pytest.raises(FrozenInstanceError):
+        side.range = None  # type: ignore[misc]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -672,3 +673,163 @@ def test_decide_auto_write_distinguishes_confirmed_single_side_from_unconfirmed(
         )
         is None
     )
+
+
+def _synth_melody_pcm(seconds: float, *, seed: int, sample_rate: int = 8000) -> np.ndarray:
+    """合成多频带时变音符序列（每 0.2s 切换双音和弦），供真实 ffmpeg 编解码回归使用。"""
+    carriers = np.array(
+        [150.0, 220.0, 320.0, 440.0, 620.0, 880.0, 1180.0, 1560.0, 2050.0, 2600.0, 3150.0, 3600.0]
+    )
+    note_samples = int(round(0.2 * sample_rate))
+    total_samples = int(round(seconds * sample_rate))
+    n_notes = (total_samples + note_samples - 1) // note_samples
+    rng = np.random.default_rng(seed)
+
+    t_note = np.arange(note_samples, dtype=np.float64) / sample_rate
+    # 加平滑包络窗减少切换咔嗒声并制造稳定帧间能量起伏
+    amp_env = 0.4 + 0.6 * np.sin(np.pi * np.arange(note_samples) / note_samples)
+    chunks: list[np.ndarray] = []
+    for _ in range(n_notes):
+        f1, f2 = rng.choice(carriers, size=2, replace=False)
+        gain1 = rng.uniform(5500.0, 9500.0)
+        gain2 = rng.uniform(3500.0, 7000.0)
+        wave = amp_env * (
+            gain1 * np.sin(2.0 * np.pi * f1 * t_note)
+            + gain2 * np.sin(2.0 * np.pi * f2 * t_note)
+        )
+        chunks.append(wave)
+    full = np.concatenate(chunks)[:total_samples]
+    return np.clip(full, -32000.0, 32000.0).astype("<i2")
+
+
+def _mux_synthetic_episode(
+    dest: Path,
+    pcm_samples: np.ndarray,
+    *,
+    duration: float,
+    ffmetadata_text: str | None = None,
+) -> None:
+    pcm_path = dest.with_suffix(".s16le")
+    pcm_path.write_bytes(pcm_samples.tobytes())
+    cmd = [
+        ffmpeg.FFMPEG,
+        "-nostdin",
+        "-hide_banner",
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=black:s=64x36:r=1:d={duration}",
+        "-f",
+        "s16le",
+        "-ar",
+        "8000",
+        "-ac",
+        "1",
+        "-i",
+        str(pcm_path),
+    ]
+    if ffmetadata_text is not None:
+        meta_path = dest.with_suffix(".ffmeta")
+        meta_path.write_text(ffmetadata_text, encoding="utf-8")
+        cmd.extend(["-f", "ffmetadata", "-i", str(meta_path), "-map_chapters", "2"])
+    cmd.extend(
+        [
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "16000",
+            str(dest),
+        ]
+    )
+    subprocess.run(cmd, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+
+@pytest.mark.render
+def test_real_lavfi_chapters_and_audio_theme_alignment(tmp_path: Path):
+    if shutil.which(ffmpeg.FFMPEG) is None or shutil.which(ffmpeg.FFPROBE) is None:
+        pytest.skip("需要本地安装 ffmpeg 与 ffprobe")
+
+    duration = 200.0
+    rate = 8000
+    op_song = _synth_melody_pcm(60.0, seed=5001, sample_rate=rate)
+    ed_song = _synth_melody_pcm(60.0, seed=6002, sample_rate=rate)
+
+    pcm1 = _synth_melody_pcm(duration, seed=101, sample_rate=rate)
+    pcm1[6 * rate : 66 * rate] = op_song
+    pcm1[120 * rate : 180 * rate] = ed_song
+
+    pcm2 = _synth_melody_pcm(duration, seed=202, sample_rate=rate)
+    pcm2[22 * rate : 82 * rate] = op_song
+    pcm2[132 * rate : 192 * rate] = ed_song
+
+    ffmeta_e01 = (
+        ";FFMETADATA1\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=6000\ntitle=Avant\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=6000\nEND=66000\ntitle=Opening\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=66000\nEND=120000\ntitle=Part A\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=120000\nEND=180000\ntitle=Ending\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=180000\nEND=200000\ntitle=次回予告\n"
+    )
+
+    v1 = tmp_path / "E01.mkv"
+    v2 = tmp_path / "E02.mkv"
+    _mux_synthetic_episode(v1, pcm1, duration=duration, ffmetadata_text=ffmeta_e01)
+    _mux_synthetic_episode(v2, pcm2, duration=duration)
+
+    dur1 = ffmpeg.probe_duration(v1)
+    dur2 = ffmpeg.probe_duration(v2)
+    assert dur1 == pytest.approx(duration, abs=0.5)
+    assert dur2 == pytest.approx(duration, abs=0.5)
+
+    # 1. 验证真实容器内嵌章节直读（含 CJK 章节标题与无章节容器）
+    chap1 = audio_themes.probe_chapters(v1, dur1)
+    assert chap1.op_range == pytest.approx((6.0, 66.0), abs=0.1)
+    assert chap1.ed_range == pytest.approx((120.0, 180.0), abs=0.1)
+    assert chap1.catalog_complete is True
+
+    chap2 = audio_themes.probe_chapters(v2, dur2)
+    assert chap2 == audio_themes.ChapterResult(None, None, False)
+
+    # 2. 验证真实音频特征解码、落盘缓存命中与跨集对角线对齐
+    proj_root = tmp_path / "proj"
+    proj_root.mkdir()
+    warnings: list[str] = []
+    fps, newly = audio_themes.collect_fingerprints(
+        proj_root, [(1, v1, dur1), (2, v2, dur2)], persist=True, warnings=warnings
+    )
+    assert warnings == []
+    assert len(newly) == 2
+    assert (proj_root / "meta" / "audio-themes" / "E01.json").is_file()
+    assert (proj_root / "meta" / "audio-themes" / "E02.json").is_file()
+
+    # 二次收集直接命中磁盘缓存，不再重提
+    fps_cached, newly_cached = audio_themes.collect_fingerprints(
+        proj_root, [(1, v1, dur1), (2, v2, dur2)], persist=True
+    )
+    assert newly_cached == []
+    assert set(fps_cached) == {1, 2}
+
+    sol = audio_themes.solve_episode_themes(fps_cached)
+    assert sol.op_locked is True
+    assert sol.ed_locked is True
+    op1, ed1 = sol.ranges[1]
+    op2, ed2 = sol.ranges[2]
+    assert op1 is not None and op1 == pytest.approx((6.0, 66.0), abs=1.5)
+    assert ed1 is not None and ed1 == pytest.approx((120.0, 180.0), abs=1.5)
+    assert op2 is not None and op2 == pytest.approx((22.0, 82.0), abs=1.5)
+    assert ed2 is not None and ed2 == pytest.approx((132.0, 192.0), abs=1.5)
