@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from tenmin.ingest.preview import (
     detect_preview_range,
     is_in_preview_range,
@@ -121,19 +123,45 @@ def test_numbered_next_episode_card_stops_at_gap_after_c_part():
     assert is_in_preview_range(1392.0, 1397.0, preview) is False
 
 
-def test_numbered_next_episode_card_before_late_header_keeps_earlier_start():
+def test_explicit_header_takes_unconditional_precedence_over_episode_card():
     cues = [
         RawCue(idx=1, start=1401.24, end=1405.0, text="(第十一話 全都得自己負責吧)"),
-        RawCue(idx=2, start=1405.5, end=1419.5, text="有声预告小剧场台词"),
+        RawCue(idx=2, start=1405.5, end=1419.5, text="前置片段"),
         RawCue(idx=3, start=1420.0, end=1424.0, text="下集预告"),
     ]
     assert detect_preview_range(
         cues, duration=1425.0, episode=10, ed_range=(1310.0, 1400.0)
-    ) == (1401.2, 1425.0)
+    ) == (1420.0, 1425.0)
+
+    with pytest.raises(TypeError):
+        detect_preview_range(cues, duration=1425.0)  # type: ignore[call-arg]
+
+
+def test_unsorted_dual_track_cues_are_sorted_chronologically_before_scan_and_walkback():
+    # 双轨字幕常见排布：屏幕注释轨（标题卡）统一挂在文件末尾，时间乱序
+    unsorted_fx = [
+        RawCue(idx=1, start=1300.0, end=1308.0, text="正片结尾台词"),
+        RawCue(idx=2, start=1409.10, end=1413.50, text="但亏损也会同倍放大喔"),
+        RawCue(idx=3, start=1400.17, end=1403.67, text="你知道吗 所谓的FX啊"),
+        RawCue(idx=4, start=1404.10, end=1408.50, text="只要加上杠杆就能撬动大资金"),
+        RawCue(idx=5, start=1415.20, end=1418.20, text="(插畫：某某)"),
+        RawCue(idx=6, start=1413.93, end=1415.18, text="(第二話)\n(有槓桿就沒問題)"),
+    ]
+    assert detect_preview_range(
+        unsorted_fx, duration=1425.0, episode=1, ed_range=(1310.0, 1400.0)
+    ) == (1400.2, 1425.0)
+
+    unsorted_headers = [
+        RawCue(idx=1, start=1422.0, end=1424.5, text="下一集,冒险家出道"),
+        RawCue(idx=2, start=1418.4, end=1420.0, text="（下集預告）"),
+    ]
+    assert detect_preview_range(
+        unsorted_headers, duration=1425.0, episode=11, ed_range=(1310.0, 1400.0)
+    ) == (1418.4, 1425.0)
 
 
 def test_rejects_mismatched_episode_number_and_conversational_false_positives():
-    # 季终集或正片悬念 C 段：提及非 N+1 集号、日常疑问句或纯反派台词均不误判
+    # 季终集或正片悬念 C 段：提及非 N+1 集号、日常疑问句、复合词（第二回合/第二集训）均不误判
     cues = [
         RawCue(idx=1, start=1417.4, end=1424.0, text="从第一话开始就一直在算计我们吗？"),
         RawCue(idx=2, start=1424.5, end=1428.7, text="下一集漫画什么时候才发售啊？"),
@@ -142,6 +170,16 @@ def test_rejects_mismatched_episode_number_and_conversational_false_positives():
     assert (
         detect_preview_range(
             cues, duration=1430.0, episode=11, ed_range=(1320.0, 1415.0)
+        )
+        is None
+    )
+    ep1_compound_c_part = [
+        RawCue(idx=1, start=1418.0, end=1422.0, text="第二回合，开始！"),
+        RawCue(idx=2, start=1422.5, end=1426.0, text="第二集训正式启动！"),
+    ]
+    assert (
+        detect_preview_range(
+            ep1_compound_c_part, duration=1430.0, episode=1, ed_range=(1310.0, 1400.0)
         )
         is None
     )

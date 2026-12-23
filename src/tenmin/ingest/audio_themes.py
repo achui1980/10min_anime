@@ -145,7 +145,7 @@ def probe_chapters(
 
     op_range: tuple[float, float] | None = None
     ed_range: tuple[float, float] | None = None
-    preview_candidate: tuple[float, float] | None = None
+    preview_candidate: tuple[int, float, float] | None = None
     titled_chapters: list[tuple[float, float, str]] = []
     has_body_title = False
     valid_chapter_count = 0
@@ -190,7 +190,7 @@ def probe_chapters(
             and start >= preview_start_floor
             and _PREVIEW_TITLE_RE.search(title)
         ):
-            preview_candidate = (start, end)
+            preview_candidate = (len(titled_chapters) - 1, start, end)
         if not (CHAPTER_MIN_SECONDS <= span <= CHAPTER_MAX_SECONDS):
             continue
         is_op = bool(_OP_TITLE_RE.search(title))
@@ -208,10 +208,10 @@ def probe_chapters(
 
     preview_range: tuple[float, float] | None = None
     if preview_candidate is not None:
-        pv_start, pv_end = preview_candidate
+        preview_idx, pv_start, pv_end = preview_candidate
         has_post_preview_story = any(
-            ch_start >= pv_end - 0.1 and bool(_STORY_CHAPTER_RE.search(ch_title))
-            for ch_start, _, ch_title in titled_chapters
+            ch_start >= pv_end - 0.5 and bool(_STORY_CHAPTER_RE.search(ch_title))
+            for ch_start, _, ch_title in titled_chapters[preview_idx + 1 :]
         )
         if not has_post_preview_story:
             pv_end = duration

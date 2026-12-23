@@ -267,6 +267,46 @@ def test_probe_chapters_keeps_preview_end_when_post_preview_story_chapter_follow
     res = audio_themes.probe_chapters(tmp_path / "ep.mkv", 1440.0)
     assert res.preview_range == (1400.0, 1415.0)
 
+    # 章节边界存在 0.3s 抖动重叠（Part C 起点比 Preview 终点早 0.3s）时仍识别为后续正片章节
+    jittered = [
+        {"start_time": "1310.0", "end_time": "1400.0", "tags": {"title": "ED"}},
+        {"start_time": "1400.0", "end_time": "1415.0", "tags": {"title": "Preview"}},
+        {"start_time": "1414.7", "end_time": "1440.0", "tags": {"title": "Part C"}},
+    ]
+    monkeypatch.setattr(
+        ffmpeg,
+        "probe_chapters_json",
+        lambda path, *, ffprobe=ffmpeg.FFPROBE: jittered,
+    )
+    assert audio_themes.probe_chapters(tmp_path / "ep.mkv", 1440.0).preview_range == (
+        1400.0,
+        1415.0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("pv_start", "pv_end"),
+    [
+        ("1422.5", "1425.0"),  # 2.5s < CHAPTER_PREVIEW_MIN_SECONDS (3.0s)
+        ("1320.0", "1415.0"),  # 95.0s > CHAPTER_PREVIEW_MAX_SECONDS (90.0s)
+    ],
+)
+def test_probe_chapters_rejects_preview_outside_duration_bounds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pv_start: str, pv_end: str
+):
+    chapters = [
+        {"start_time": "0.0", "end_time": "90.0", "tags": {"title": "OP"}},
+        {"start_time": "90.0", "end_time": "1310.0", "tags": {"title": "Part A"}},
+        {"start_time": pv_start, "end_time": pv_end, "tags": {"title": "次回予告"}},
+    ]
+    monkeypatch.setattr(
+        ffmpeg,
+        "probe_chapters_json",
+        lambda path, *, ffprobe=ffmpeg.FFPROBE: chapters,
+    )
+    res = audio_themes.probe_chapters(tmp_path / "ep.mkv", 1425.0)
+    assert res.preview_range is None
+
 
 @pytest.mark.parametrize("bad_preview_title", ["Previewer", "Previewing", "Trailers", "犯罪予告"])
 def test_probe_chapters_rejects_preview_word_interior_false_positives(
