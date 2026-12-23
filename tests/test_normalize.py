@@ -681,6 +681,25 @@ def test_build_track_manual_preview_range_overrides_auto_and_supports_open_end(t
     assert track_disabled.preview_range is None
     assert next(ln for ln in track_disabled.lines if "冒险家出道" in ln.text).kind == "dialogue"
 
+    # 显式配置的逐集或项目默认区间即便超出本集片长（解析为 None），也绝不回退触发自动检测
+    track_oob_ep = build_track(
+        srt,
+        episode=1,
+        duration=1445.0,
+        preview_range=(1500.0, None),
+    )
+    assert track_oob_ep.preview_range is None
+    assert next(ln for ln in track_oob_ep.lines if "冒险家出道" in ln.text).kind == "dialogue"
+
+    track_oob_default = build_track(
+        srt,
+        episode=1,
+        duration=1445.0,
+        credits=CreditsConfig(default_preview_range=(1500.0, None)),
+    )
+    assert track_oob_default.preview_range is None
+    assert next(ln for ln in track_oob_default.lines if "冒险家出道" in ln.text).kind == "dialogue"
+
     assert resolve_manual_preview_range((1410.0, None), (1420.0, None), duration=1445.0) == (
         1410.0,
         1445.0,

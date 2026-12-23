@@ -185,7 +185,7 @@ def test_auto_match_credits_writes_preview_range_from_chapters_or_existing_srt(
     assert cfg_fresh.episodes[0].preview_range == (1436.0, 1445.0)
     assert "E01：下集预告 1436–1445 秒（字幕锚点），已写入 project.yaml" in capsys.readouterr().out
 
-    # 4. 非硬字幕生肉复用不旧于源片的 .asr.srt 缓存；default_preview_range 超出本集片长（解析为 inferred）时仍允许自动检测
+    # 4. 非硬字幕生肉复用不旧于源片的 .asr.srt 缓存（default_preview_range 未配置）
     asr_dir = tmp_path / "asr_case"
     (asr_dir / "srt").mkdir(parents=True)
     asr_vid = asr_dir / "e1.mp4"
@@ -199,7 +199,7 @@ def test_auto_match_credits_writes_preview_range_from_chapters_or_existing_srt(
     os.utime(asr_cache, (2000.0, 2000.0))
     asr_yaml = asr_dir / "project.yaml"
     asr_yaml.write_text(
-        "show: 转写测试\nslug: asrtest\ncredits:\n  default_preview_range: [1500.0, null]\n"
+        "show: 转写测试\nslug: asrtest\n"
         "episodes:\n  - number: 1\n    video: e1.mp4\n"
         "    op_range: [0, 90]\n    ed_range: [1310, 1400]\n",
         encoding="utf-8",
@@ -213,6 +213,7 @@ def test_auto_match_credits_never_overwrites_manual_or_default_preview_range(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from tenmin.ingest import audio_themes
+    from tenmin.pipeline import run_ingest
 
     monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1445.0)
     monkeypatch.setattr(
@@ -257,3 +258,63 @@ def test_auto_match_credits_never_overwrites_manual_or_default_preview_range(
     cfg_d, _ = auto_match_credits(load_project(default_yaml), [1])
     assert cfg_d.episodes[0].preview_range is None
     assert default_yaml.read_text(encoding="utf-8") == before_default
+
+    # 即便 default_preview_range 或逐集 preview_range 起点超出本集片长（如 [1500.0, null] > 1445.0s），
+    # 前置预检也不得探测媒体或写回逐集 preview_range，ingest 也不得触发自动检测或写回
+    oob_default_dir = tmp_path / "oob_default"
+    (oob_default_dir / "srt").mkdir(parents=True)
+    (oob_default_dir / "e1.mkv").write_bytes(b"mkv")
+    (oob_default_dir / "srt" / "E01.srt").write_text(
+        "1\n00:23:56,040 --> 00:23:58,200\n下一集，冒险家出道\n",
+        encoding="utf-8",
+    )
+    oob_default_yaml = oob_default_dir / "project.yaml"
+    oob_default_yaml.write_text(
+        "show: 超界默认测试\nslug: oobd\ncredits:\n"
+        "  default_op_range: [0, 90]\n  default_ed_range: [1310, 1400]\n"
+        "  default_preview_range: [1500.0, null]\n"
+        "episodes:\n  - number: 1\n    srt: srt/E01.srt\n    video: e1.mkv\n",
+        encoding="utf-8",
+    )
+    before_oob_default = oob_default_yaml.read_text(encoding="utf-8")
+    duration_calls: list[int] = []
+    monkeypatch.setattr(
+        "tenmin.pipeline._source_duration",
+        lambda cfg, ep: (duration_calls.append(ep.number) or 1445.0),
+    )
+    detect_calls: list[int] = []
+    monkeypatch.setattr(
+        "tenmin.ingest.normalize.detect_preview_range",
+        lambda cues, **kw: (detect_calls.append(kw["episode"]) or (1436.0, 1445.0)),
+    )
+    cfg_oob_d, _ = auto_match_credits(load_project(oob_default_yaml), [1])
+    assert duration_calls == []
+    assert detect_calls == []
+    assert cfg_oob_d.episodes[0].preview_range is None
+    assert oob_default_yaml.read_text(encoding="utf-8") == before_oob_default
+
+    tracks_oob_d = run_ingest(cfg_oob_d)
+    assert detect_calls == []
+    assert tracks_oob_d[0].preview_range is None
+    assert oob_default_yaml.read_text(encoding="utf-8") == before_oob_default
+
+    oob_ep_dir = tmp_path / "oob_ep"
+    (oob_ep_dir / "srt").mkdir(parents=True)
+    (oob_ep_dir / "e1.mkv").write_bytes(b"mkv")
+    (oob_ep_dir / "srt" / "E01.srt").write_text(
+        "1\n00:23:56,040 --> 00:23:58,200\n下一集，冒险家出道\n",
+        encoding="utf-8",
+    )
+    oob_ep_yaml = oob_ep_dir / "project.yaml"
+    oob_ep_yaml.write_text(
+        "show: 超界单集测试\nslug: oobep\ncredits:\n"
+        "  default_op_range: [0, 90]\n  default_ed_range: [1310, 1400]\n"
+        "episodes:\n  - number: 1\n    srt: srt/E01.srt\n    video: e1.mkv\n"
+        "    preview_range: [1500.0, null]\n",
+        encoding="utf-8",
+    )
+    before_oob_ep = oob_ep_yaml.read_text(encoding="utf-8")
+    cfg_oob_ep, _ = auto_match_credits(load_project(oob_ep_yaml), [1])
+    assert detect_calls == []
+    assert cfg_oob_ep.episodes[0].preview_range == (1500.0, None)
+    assert oob_ep_yaml.read_text(encoding="utf-8") == before_oob_ep

@@ -21,7 +21,7 @@ from tenmin.content_check.models import CheckOutcome, ContentCheckError
 from tenmin.content_check.service import check_video
 from tenmin.docgen.narration import render_narration
 from tenmin.docgen.table import render_table
-from tenmin.ingest.normalize import build_track, credit_range_source, preview_range_source
+from tenmin.ingest.normalize import build_track, credit_range_source
 from tenmin.ingest.ocr_correction import prepare_asr, select_corrected
 from tenmin.ingest.resolve import _is_usable_cache, resolve_subtitle_source
 from tenmin.mask import DEFAULT_SIGMA, load_mask
@@ -523,12 +523,9 @@ def _maybe_write_stage_b_preview(
 ) -> None:
     if (
         episode.preview_range is None
+        and cfg.credits.default_preview_range is None
         and cfg.credits.auto_detect
         and track.preview_range is not None
-        and preview_range_source(
-            episode.preview_range, cfg.credits.default_preview_range, track.duration
-        )
-        == "inferred"
         and cfg.config_path is not None
         and cfg.config_path.is_file()
     ):
@@ -1427,7 +1424,7 @@ def _auto_match_previews(
     from tenmin.ingest import audio_themes
 
     credits = cfg.credits
-    if not credits.auto_detect:
+    if not credits.auto_detect or credits.default_preview_range is not None:
         return cfg
     if cfg.config_path is None or not cfg.config_path.is_file():
         return cfg
@@ -1450,8 +1447,6 @@ def _auto_match_previews(
             dur = _source_duration(cfg, ep)
             durations[ep.number] = dur
         if dur is None:
-            continue
-        if preview_range_source(ep.preview_range, credits.default_preview_range, dur) != "inferred":
             continue
 
         if ep.number in chapters_by_ep:

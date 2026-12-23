@@ -308,10 +308,7 @@ def build_track(
         resolved_preview = manual_preview
     elif (
         preview_range is None
-        and preview_range_source(
-            preview_range, credits.default_preview_range, duration
-        )
-        == "inferred"
+        and credits.default_preview_range is None
         and credits.auto_detect
     ):
         resolved_preview = detect_preview_range(
