@@ -181,17 +181,9 @@ def preview_range_source(
     duration: float | None,
 ) -> Literal["episode", "project", "inferred"]:
     """下集预告三级优先级里实际生效的是哪一级。"""
-    if (
-        episode_range is not None
-        and resolve_manual_preview_range(episode_range, None, duration=duration)
-        is not None
-    ):
+    if episode_range is not None:
         return "episode"
-    if (
-        episode_range is None
-        and resolve_manual_preview_range(None, project_default, duration=duration)
-        is not None
-    ):
+    if resolve_manual_preview_range(None, project_default, duration=duration) is not None:
         return "project"
     return "inferred"
 

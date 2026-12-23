@@ -599,9 +599,8 @@ def test_build_track_marks_detected_preview_as_credits_and_keeps_c_part_dialogue
             (1365.0, 1370.0, "主题歌协力 山田太郎"),
             (1380.0, 1385.0, "制作 某制作委员会"),
             (1415.4, 1428.2, "新手冒险家上路要多小心喔"),
-            (1429.5, 1433.0, "你知道吗 下集小剧场开始啦"),
-            (1433.8, 1436.0, "(第三話)\n(全新試煉)"),
             (1436.04, 1438.2, "下一集，冒险家出道"),
+            (1438.5, 1441.0, "(第三話)\n(全新試煉)"),
         ],
     )
     track = build_track(srt, episode=2, duration=1445.0)
@@ -621,6 +620,7 @@ def test_build_track_marks_detected_preview_as_credits_and_keeps_c_part_dialogue
             (1415.4, 1428.2, "这是 ED 后保留的正片 C 段"),
             (1431.0, 1434.5, "小剧场第一句"),
             (1435.2, 1438.0, "(第三話)\n(有槓桿就沒問題)"),
+            (1439.0, 1442.0, "下集预告"),
         ],
     )
     fx_track = build_track(
@@ -705,6 +705,8 @@ def test_build_track_manual_preview_range_overrides_auto_and_supports_open_end(t
         1445.0,
     )
     assert preview_range_source((1410.0, None), (1420.0, None), 1445.0) == "episode"
+    assert preview_range_source((1500.0, None), (1420.0, None), 1445.0) == "episode"
+    assert preview_range_source((1410.0, None), None, None) == "episode"
     assert preview_range_source(None, (1420.0, None), 1445.0) == "project"
     assert preview_range_source(None, None, 1445.0) == "inferred"
     assert preview_range_source(None, (1420.0, None), 100.0) == "inferred"

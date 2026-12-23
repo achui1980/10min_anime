@@ -283,6 +283,37 @@ def test_probe_chapters_keeps_preview_end_when_post_preview_story_chapter_follow
         1415.0,
     )
 
+    # 精确 5.0s 边界的正片章节保留原终点；不足 5.0s 的短尾章（如误标为 Part C 的 4.9s 底卡）仍延伸至 duration
+    exact_5s = [
+        {"start_time": "1310.0", "end_time": "1400.0", "tags": {"title": "ED"}},
+        {"start_time": "1400.0", "end_time": "1415.0", "tags": {"title": "Preview"}},
+        {"start_time": "1415.0", "end_time": "1420.0", "tags": {"title": "Part C"}},
+    ]
+    monkeypatch.setattr(
+        ffmpeg,
+        "probe_chapters_json",
+        lambda path, *, ffprobe=ffmpeg.FFPROBE: exact_5s,
+    )
+    assert audio_themes.probe_chapters(tmp_path / "ep.mkv", 1425.44).preview_range == (
+        1400.0,
+        1415.0,
+    )
+
+    short_trailing = [
+        {"start_time": "1310.0", "end_time": "1400.0", "tags": {"title": "ED"}},
+        {"start_time": "1400.0", "end_time": "1415.0", "tags": {"title": "Preview"}},
+        {"start_time": "1415.0", "end_time": "1419.9", "tags": {"title": "Part C"}},
+    ]
+    monkeypatch.setattr(
+        ffmpeg,
+        "probe_chapters_json",
+        lambda path, *, ffprobe=ffmpeg.FFPROBE: short_trailing,
+    )
+    assert audio_themes.probe_chapters(tmp_path / "ep.mkv", 1425.44).preview_range == (
+        1400.0,
+        1425.4,
+    )
+
 
 @pytest.mark.parametrize(
     ("pv_start", "pv_end"),

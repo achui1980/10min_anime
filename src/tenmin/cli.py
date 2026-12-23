@@ -139,6 +139,7 @@ PROJECT_TEMPLATE_HEADER = """\
 #     video: /abs/path/to/E02.mkv
 #     op_range: null
 #     ed_range: null
+#     preview_range: null
 #     hardsub: null
 """
 
@@ -502,8 +503,7 @@ def inspect(
         cfg.credits.default_preview_range,
         track.duration,
     )
-    if track.preview_range is not None or pv_source != "inferred":
-        typer.echo(f"  下集预告：{track.preview_range}（{_RANGE_SOURCE_LABEL[pv_source]}）")
+    typer.echo(f"  下集预告：{track.preview_range}（{_RANGE_SOURCE_LABEL[pv_source]}）")
     if track.skipped_blocks or track.clamped_cues:
         typer.secho(
             f"  解析期坏数据：跳过 {track.skipped_blocks} 个无时间戳块、"

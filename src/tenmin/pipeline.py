@@ -1161,14 +1161,14 @@ def _auto_match_op_ed(
     *,
     durations: dict[int, float | None],
     chapters_by_ep: dict[int, Any],
-) -> tuple[ProjectConfig, list[str], bool]:
-    """OP/ED 自动定位与写回；返回 (cfg, warnings, abort_further_probing)。"""
+) -> tuple[ProjectConfig, list[str]]:
+    """OP/ED 自动定位与写回；返回 (cfg, warnings)。"""
     from tenmin import importer
     from tenmin.ingest import audio_themes
 
     credits = cfg.credits
     if credits.default_op_range is not None or credits.default_ed_range is not None:
-        return cfg, [], False
+        return cfg, []
 
     overrides = {
         side: cfg.root / path
@@ -1177,7 +1177,7 @@ def _auto_match_op_ed(
     }
     need_auto = credits.auto_detect and len(overrides) < 2
     if not overrides and not need_auto:
-        return cfg, [], False
+        return cfg, []
 
     wanted = set(numbers)
     targets = [
@@ -1191,7 +1191,7 @@ def _auto_match_op_ed(
     ]
     video_episodes = [ep for ep in cfg.episodes if ep.has_source and ep.video is not None]
     if not targets and not (need_auto and video_episodes):
-        return cfg, [], False
+        return cfg, []
 
     warnings: list[str] = []
     references: dict[str, int] = {}
@@ -1202,7 +1202,7 @@ def _auto_match_op_ed(
             raise
         except (FFmpegError, FileNotFoundError, OSError, ValueError) as error:
             warnings.append(f"OP/ED 参考截图读取失败，按未手填区间继续：{_short_error(error)}")
-            return cfg, warnings, True
+            return cfg, warnings
 
     av_matched: dict[int, tuple[importer.AvSide | None, importer.AvSide | None]] = {}
     if references and targets:
@@ -1239,7 +1239,7 @@ def _auto_match_op_ed(
                 )
         if wrote:
             cfg = load_project(cfg.config_path)
-        return cfg, warnings, False
+        return cfg, warnings
 
     target_nums = {ep.number for ep in targets}
     video_by_ep: dict[int, Path | None] = {}
@@ -1422,7 +1422,7 @@ def _auto_match_op_ed(
 
     if wrote:
         cfg = load_project(cfg.config_path)
-    return cfg, warnings, False
+    return cfg, warnings
 
 
 def _auto_match_previews(
@@ -1524,11 +1524,9 @@ def auto_match_credits(
     """在写配置切片前为无手填区间的目标集自动定位并写回 OP/ED 与下集预告区间。"""
     durations: dict[int, float | None] = {}
     chapters_by_ep: dict[int, Any] = {}
-    cfg, warnings, aborted = _auto_match_op_ed(
+    cfg, warnings = _auto_match_op_ed(
         cfg, numbers, durations=durations, chapters_by_ep=chapters_by_ep
     )
-    if aborted:
-        return cfg, warnings
     cfg = _auto_match_previews(
         cfg, numbers, durations=durations, chapters_by_ep=chapters_by_ep
     )

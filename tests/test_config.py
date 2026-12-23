@@ -1093,3 +1093,14 @@ def test_preview_range_accepts_closed_and_open_end_and_rejects_inverted(tmp_path
             CreditsConfig(default_preview_range=bad_range)
 
 
+def test_project_example_yaml_matches_defaults_and_documents_preview_range():
+    example_path = Path(__file__).resolve().parent.parent / "project.example.yaml"
+    raw = example_path.read_text(encoding="utf-8")
+    assert "#   preview_range: null" in raw
+    assert "default_preview_range: null" in raw
+    assert "auto_detect: true" in raw
+    cfg = load_project(example_path)
+    assert cfg.credits.auto_detect is True
+    assert cfg.credits.default_preview_range is None
+
+

@@ -1093,6 +1093,7 @@ def test_registering_keeps_the_init_header_comments(work, tmp_path, monkeypatch)
 
     assert result.exit_code == 0, out(result)
     after = path.read_text(encoding="utf-8")
+    assert "#     preview_range: null" in PROJECT_TEMPLATE_HEADER
     assert after.startswith(PROJECT_TEMPLATE_HEADER.format(slug="saijo"))
     removed = [
         line
@@ -1190,10 +1191,29 @@ def test_inspect_displays_preview_range_when_present(work):
     )
     assert result.exit_code == 0, out(result)
     text = out(result)
-    assert "下集预告" in text
-    assert "1400.2" in text
-    assert "1425.0" in text
-    assert "（自动推断）" in text
+    assert "  下集预告：(1400.2, 1425.0)（自动推断）" in text
+
+    # 未检出下集预告时同样无条件打印 None（自动推断）；手填超界导致解析为 None 时显示（逐集手填）
+    track_none = track.model_copy(update={"preview_range": None})
+    (root / "01_dialogue" / "E01.dialogue.json").write_text(
+        track_none.model_dump_json(indent=2), encoding="utf-8"
+    )
+    res_none = runner.invoke(
+        app, ["inspect", "fx", "--work-dir", str(work), "--episode", "1"]
+    )
+    assert res_none.exit_code == 0, out(res_none)
+    assert "  下集预告：None（自动推断）" in out(res_none)
+
+    (root / "project.yaml").write_text(
+        "show: FX战士\nslug: fx\nepisodes:\n  - number: 1\n    video: e01.mp4\n"
+        "    preview_range: [1500.0, null]\n",
+        encoding="utf-8",
+    )
+    res_manual_oob = runner.invoke(
+        app, ["inspect", "fx", "--work-dir", str(work), "--episode", "1"]
+    )
+    assert res_manual_oob.exit_code == 0, out(res_manual_oob)
+    assert "  下集预告：None（逐集手填）" in out(res_manual_oob)
 
 
 # --- tenmin import ------------------------------------------------------------

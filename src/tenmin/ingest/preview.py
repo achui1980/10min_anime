@@ -7,7 +7,7 @@ import math
 import re
 import unicodedata
 
-from tenmin.ingest import clean
+from tenmin.ingest import clean, credits
 from tenmin.ingest.srt_parser import RawCue
 
 MIN_EPISODE_DURATION = 180.0
@@ -36,10 +36,10 @@ _LINE_INITIAL_NEXT_RE = re.compile(
     r"|(?:下[一]?[集話话回]|次回)\s+[^\s，,。！？!?]{1,16}$"
     r")",
 )
-# 排除日常对话疑问或泛指词汇（如「下一集漫画什么时候出？」「次回作」）
+# 排除日常对话疑问或泛指词汇（如「下一集漫画什么时候出？」「下一集动画」「下一集，再说吧」）
 _CONVERSATIONAL_FALSE_RE = re.compile(
-    r"(?:[？?]|漫画|漫畫|小说|小說|游戏|遊戲|单行本|單行本|发售|發售|更新|"
-    r"杂志|雜誌|节目|節目|次回作|下回分解|下集再|下次再)"
+    r"(?:[？?]|漫画|漫畫|动画|動畫|小说|小說|游戏|遊戲|单行本|單行本|发售|發售|更新|"
+    r"杂志|雜誌|节目|節目|次回作|下回分解|下次再|下\s*(?:一\s*)?[集話话回][，,\s]*再)"
 )
 _STANDALONE_EPISODE_CARD_RE = re.compile(
     r"^[（(【\[「『\s]*第\s*(?P<num>[一二三四五六七八九十百零〇两兩\d]+)\s*[集話话回]"
@@ -151,11 +151,30 @@ def _matches_next_episode_card(line: str, *, target_next_episode: int) -> bool:
     return parsed == target_next_episode
 
 
+def _is_anchor_a_cue(cue: RawCue, *, duration: float) -> bool:
+    stripped = clean.strip_markup(cue.text)
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    candidates = [*lines, " ".join(lines)] if len(lines) == 2 else lines
+    return any(
+        _is_explicit_preview_line(ln, cue_start=cue.start, duration=duration)
+        for ln in candidates
+    )
+
+
+def _is_anchor_b_cue(cue: RawCue, *, target_next_episode: int) -> bool:
+    stripped = clean.strip_markup(cue.text)
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    return any(
+        _matches_next_episode_card(ln, target_next_episode=target_next_episode)
+        for ln in lines
+    )
+
+
 def detect_preview_range(
     cues: Sequence[RawCue],
     *,
     duration: float | None,
-    episode: int,
+    episode: int | None = None,
     ed_range: tuple[float, float] | None = None,
 ) -> tuple[float, float] | None:
     """在清洗剥离括号标题卡之前扫描片尾 RawCue，识别下集预告 [start, duration]。"""
@@ -188,42 +207,55 @@ def detect_preview_range(
         else 0.0
     )
 
-    min_start = max(tail_floor, ed_floor)
+    floor = max(tail_floor, ed_floor)
     tail_cues = sorted(
-        (c for c in cues if c.start >= min_start and c.end > c.start),
+        (
+            c
+            for c in cues
+            if c.start >= floor and c.start < duration and c.end > c.start
+        ),
         key=lambda c: (c.start, c.end),
     )
     if not tail_cues:
         return None
 
-    # 锚点 A：显式「下集预告 / 次回予告 / 下一集，...」—— 直接从该条起点切到片尾，绝不向前倒推
-    for cue in tail_cues:
-        stripped = clean.strip_markup(cue.text)
-        lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
-        candidates = [*lines, " ".join(lines)] if len(lines) == 2 else lines
-        if any(
-            _is_explicit_preview_line(ln, cue_start=cue.start, duration=duration)
-            for ln in candidates
-        ):
-            return round_preview_range((cue.start, duration), duration=duration)
+    anchor_a_idx = next(
+        (
+            idx
+            for idx, cue in enumerate(tail_cues)
+            if _is_anchor_a_cue(cue, duration=duration)
+        ),
+        None,
+    )
+    target_next = episode + 1 if episode is not None else None
+    anchor_b_idx = (
+        next(
+            (
+                idx
+                for idx, cue in enumerate(tail_cues)
+                if _is_anchor_b_cue(cue, target_next_episode=target_next)
+            ),
+            None,
+        )
+        if target_next is not None
+        else None
+    )
 
-    # 锚点 B：独立/括号标题卡「第 {episode + 1} 話/集/回」—— 沿 ED 后紧凑连续台词簇回溯簇首
-    target_next = episode + 1
-    anchor_idx: int | None = None
-    for idx, cue in enumerate(tail_cues):
-        stripped = clean.strip_markup(cue.text)
-        lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
-        if any(
-            _matches_next_episode_card(ln, target_next_episode=target_next)
-            for ln in lines
-        ):
-            anchor_idx = idx
-            break
-
-    if anchor_idx is None:
+    if anchor_a_idx is None and anchor_b_idx is None:
         return None
 
-    anchor_cue = tail_cues[anchor_idx]
+    # 锚点 A 在锚点 B 之前（或同时命中，或仅有锚点 A）：直接从锚点 A 起点切到片尾，绝不向前倒推吞并 C 段
+    if anchor_a_idx is not None and (
+        anchor_b_idx is None or anchor_a_idx <= anchor_b_idx
+    ):
+        return round_preview_range(
+            (tail_cues[anchor_a_idx].start, duration), duration=duration
+        )
+
+    # 锚点 B 早于锚点 A（或仅有锚点 B）：仅在已知后半段常规 ED 护栏内沿紧凑连续台词簇回溯簇首
+    if anchor_b_idx is None:
+        return None
+    anchor_cue = tail_cues[anchor_b_idx]
     cluster_start = anchor_cue.start
     if (
         has_regular_ed
@@ -231,16 +263,25 @@ def detect_preview_range(
         and ed_range[1] >= anchor_cue.start - CLUSTER_MAX_LOOKBACK_SECONDS
     ):
         hard_floor = max(
-            min_start,
+            floor,
             anchor_cue.start - CLUSTER_MAX_LOOKBACK_SECONDS,
             ed_range[1] - 1.0,
         )
-        cur = anchor_idx
+        cur = anchor_b_idx
         while cur > 0:
             prev_cue = tail_cues[cur - 1]
             cur_cue = tail_cues[cur]
             gap = cur_cue.start - prev_cue.end
             if gap > CLUSTER_MAX_GAP_SECONDS or prev_cue.start < hard_floor:
+                break
+            prev_is_anchor = _is_anchor_a_cue(prev_cue, duration=duration) or (
+                target_next is not None
+                and _is_anchor_b_cue(prev_cue, target_next_episode=target_next)
+            )
+            if not prev_is_anchor and (
+                credits.is_credits(prev_cue.text)
+                or credits.is_credits(clean.strip_markup(prev_cue.text))
+            ):
                 break
             cluster_start = prev_cue.start
             cur -= 1

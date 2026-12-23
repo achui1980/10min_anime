@@ -125,18 +125,37 @@ def test_numbered_next_episode_card_stops_at_gap_after_c_part():
     assert is_in_preview_range(1392.0, 1397.0, preview) is False
 
 
-def test_explicit_header_takes_unconditional_precedence_over_episode_card():
-    cues = [
-        RawCue(idx=1, start=1401.24, end=1405.0, text="(第十一話 全都得自己負責吧)"),
-        RawCue(idx=2, start=1405.5, end=1419.5, text="前置片段"),
-        RawCue(idx=3, start=1420.0, end=1424.0, text="下集预告"),
+def test_coexistence_of_anchor_b_and_anchor_a_and_optional_episode():
+    # 1. 锚点 B 在前（1401s 小剧场簇）、锚点 A 在后（1420s）：取更早的锚点 B 簇首 [1401.0, 1425.0]
+    b_then_a = [
+        RawCue(idx=1, start=1401.0, end=1404.5, text="你知道吗 所谓的FX啊"),
+        RawCue(idx=2, start=1405.0, end=1410.0, text="(第十一話 全都得自己負責吧)"),
+        RawCue(idx=3, start=1410.5, end=1419.5, text="九成的人都在悄悄爆仓喔"),
+        RawCue(idx=4, start=1420.0, end=1424.0, text="下集预告"),
     ]
     assert detect_preview_range(
-        cues, duration=1425.0, episode=10, ed_range=(1310.0, 1400.0)
-    ) == (1420.0, 1425.0)
+        b_then_a, duration=1425.0, episode=10, ed_range=(1310.0, 1400.0)
+    ) == (1401.0, 1425.0)
 
-    with pytest.raises(TypeError):
-        detect_preview_range(cues, duration=1425.0)  # type: ignore[call-arg]
+    # 2. 锚点 A 在前（1420.5s，紧随 C 段 [1414.0, 1419.5]）、锚点 B 在后（1422.0s）：
+    # 停在锚点 A [1420.5, 1425.0]，绝不倒推吞并前置 C 段
+    a_then_b = [
+        RawCue(idx=1, start=1414.0, end=1419.5, text="这是 ED 后的正片 C 段台词"),
+        RawCue(idx=2, start=1420.5, end=1421.8, text="下集预告"),
+        RawCue(idx=3, start=1422.0, end=1424.5, text="(第十一話 全都得自己負責吧)"),
+    ]
+    preview_ab = detect_preview_range(
+        a_then_b, duration=1425.0, episode=10, ed_range=(1310.0, 1400.0)
+    )
+    assert preview_ab == (1420.5, 1425.0)
+    assert is_in_preview_range(1414.0, 1419.5, preview_ab) is False
+
+    # 3. episode=None（默认签名）：照常识别锚点 A，遇到仅含锚点 B 的字幕安全返回 None 而不抛 TypeError
+    assert detect_preview_range(a_then_b, duration=1425.0) == (1420.5, 1425.0)
+    b_only = [
+        RawCue(idx=1, start=1401.0, end=1405.0, text="(第十一話 全都得自己負責吧)"),
+    ]
+    assert detect_preview_range(b_only, duration=1425.0, episode=None) is None
 
 
 def test_unsorted_dual_track_cues_are_sorted_chronologically_before_scan_and_walkback():
@@ -166,8 +185,11 @@ def test_rejects_mismatched_episode_number_and_conversational_false_positives():
     # 季终集或正片悬念 C 段：提及非 N+1 集号、日常疑问句、复合词（第二回合/第二集训）均不误判
     cues = [
         RawCue(idx=1, start=1417.4, end=1424.0, text="从第一话开始就一直在算计我们吗？"),
-        RawCue(idx=2, start=1424.5, end=1428.7, text="下一集漫画什么时候才发售啊？"),
-        RawCue(idx=3, start=1428.8, end=1429.8, text="下次再见"),
+        RawCue(idx=2, start=1424.5, end=1426.0, text="下一集漫画什么时候才发售啊？"),
+        RawCue(idx=3, start=1426.2, end=1427.0, text="下一集动画"),
+        RawCue(idx=4, start=1427.1, end=1427.8, text="下一集 动画"),
+        RawCue(idx=5, start=1427.9, end=1428.7, text="下一集，再说吧"),
+        RawCue(idx=6, start=1428.8, end=1429.8, text="下次再见"),
     ]
     assert (
         detect_preview_range(
@@ -252,6 +274,30 @@ def test_anchor_b_walkback_requires_regular_ed_within_lookback_distance():
         assert detect_preview_range(
             c_part_before_card, duration=1426.0, episode=10, ed_range=non_guarding_ed
         ) == (1420.5, 1426.0)
+
+    # 3. 纯职员表/版权行（credits.is_credits）阻断锚点 B 向前回溯，避免把职员表作桥吞入 C 段或拉进 ED 字幕
+    bridged_by_credits = [
+        RawCue(idx=1, start=1401.0, end=1404.5, text="这是 ED 后的正片 C 段末句"),
+        RawCue(idx=2, start=1405.5, end=1407.5, text="© 某制作委员会"),
+        RawCue(idx=3, start=1408.5, end=1412.0, text="你知道吗 所谓的FX啊"),
+        RawCue(idx=4, start=1412.5, end=1416.0, text="(第二話)\n(有槓桿就沒問題)"),
+    ]
+    assert detect_preview_range(
+        bridged_by_credits, duration=1425.0, episode=1, ed_range=(1310.0, 1400.0)
+    ) == (1408.5, 1425.0)
+
+    # 4. 起点超出或等于片长（c.start >= duration）的越界 cue 一律忽略，不触发回溯或假命中
+    oob_cues = [
+        RawCue(idx=1, start=1420.0, end=1424.0, text="正片收尾台词"),
+        RawCue(idx=2, start=1425.0, end=1427.0, text="下集预告"),
+        RawCue(idx=3, start=1426.0, end=1428.0, text="(第二話)"),
+    ]
+    assert (
+        detect_preview_range(
+            oob_cues, duration=1425.0, episode=1, ed_range=(1310.0, 1400.0)
+        )
+        is None
+    )
 
 
 def _locate_real_work_dir(repo_root: Path | None = None) -> Path | None:

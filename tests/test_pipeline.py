@@ -4877,6 +4877,11 @@ def test_auto_match_credits_bad_reference_and_confirmed_single_side_override(
         encoding="utf-8",
     )
     monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
 
     # 参考截图缺失时直接返回单条读取失败警告，不继续跑后续流程制造逐集「未命中」假警告
     _, bad_ref_warns = auto_match_credits(load_project(yaml_path), [1, 2, 3])
@@ -4897,11 +4902,6 @@ def test_auto_match_credits_bad_reference_and_confirmed_single_side_override(
         2: _make_fp(2, 1440.0, op=(10.0, 100.0), ed=(1310.0, 1400.0), bg_seed=2),
         3: _make_fp(3, 1440.0, op=(10.0, 100.0), ed=None, bg_seed=3),
     }
-    monkeypatch.setattr(
-        audio_themes,
-        "probe_chapters",
-        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
-    )
     monkeypatch.setattr(
         audio_themes,
         "extract_fingerprint",

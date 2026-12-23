@@ -32,6 +32,7 @@ CHAPTER_BOUNDARY_CAP_SECONDS = 600.0
 CHAPTER_PREVIEW_MIN_SECONDS = 3.0
 CHAPTER_PREVIEW_MAX_SECONDS = 90.0
 CHAPTER_PREVIEW_TAIL_WINDOW = 300.0
+CHAPTER_POST_PREVIEW_STORY_MIN_SECONDS = 5.0
 
 CACHE_SCHEMA_VERSION = 1
 CACHE_SUBDIR = Path("meta") / "audio-themes"
@@ -210,8 +211,10 @@ def probe_chapters(
     if preview_candidate is not None:
         preview_idx, pv_start, pv_end = preview_candidate
         has_post_preview_story = any(
-            ch_start >= pv_end - 0.5 and bool(_STORY_CHAPTER_RE.search(ch_title))
-            for ch_start, _, ch_title in titled_chapters[preview_idx + 1 :]
+            ch_start >= pv_end - 0.5
+            and (ch_end - ch_start) >= CHAPTER_POST_PREVIEW_STORY_MIN_SECONDS
+            and bool(_STORY_CHAPTER_RE.search(ch_title))
+            for ch_start, ch_end, ch_title in titled_chapters[preview_idx + 1 :]
         )
         if not has_post_preview_story:
             pv_end = duration

@@ -29,6 +29,21 @@ def _project(tmp_path: Path, episode: str, credits: str = "") -> Path:
     return yaml_path
 
 
+@pytest.fixture(autouse=True)
+def _stub_media_probes(monkeypatch: pytest.MonkeyPatch):
+    """本文件的 1 字节占位视频统一打桩媒体探测，不启动真实 ffprobe 子进程。"""
+    from tenmin.ingest import audio_themes
+
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1440.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(
+            None, None, False, preview_range=None
+        ),
+    )
+
+
 @pytest.fixture
 def matcher(monkeypatch):
     calls = []
@@ -91,6 +106,38 @@ def test_one_side_failure_writes_nothing(tmp_path, monkeypatch):
     assert len(warnings) == 1 and "没找到" in warnings[0]
     assert cfg.episodes[0].op_range is None
     assert yaml_path.read_text(encoding="utf-8") == before
+
+
+def test_broken_op_reference_warns_for_oped_and_still_writes_chapter_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tenmin.ingest import audio_themes
+
+    (tmp_path / "e1.mkv").write_bytes(b"v")
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 损坏截图测试\nslug: badref\ncredits:\n  op_reference: missing_op.png\n"
+        "episodes:\n  - number: 1\n    video: e1.mkv\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1445.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(
+            (10.0, 100.0), (1310.0, 1400.0), True, preview_range=(1436.0, 1445.0)
+        ),
+    )
+
+    cfg, warnings = auto_match_credits(load_project(yaml_path), [1])
+    assert len(warnings) == 1
+    assert "OP/ED 参考截图读取失败" in warnings[0]
+    assert not any("未命中" in w for w in warnings)
+    assert cfg.episodes[0].op_range is None
+    assert cfg.episodes[0].ed_range is None
+    assert cfg.episodes[0].preview_range == (1436.0, 1445.0)
+    assert load_project(yaml_path).episodes[0].preview_range == (1436.0, 1445.0)
+    assert "E01：下集预告 1436–1445 秒（章节），已写入 project.yaml" in capsys.readouterr().out
 
 
 def test_auto_match_credits_writes_preview_range_from_chapters_or_existing_srt(
