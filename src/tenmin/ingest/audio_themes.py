@@ -29,6 +29,9 @@ SHORT_TAIL_START_RATIO = 0.55
 CHAPTER_MIN_SECONDS = 30.0
 CHAPTER_MAX_SECONDS = 150.0
 CHAPTER_BOUNDARY_CAP_SECONDS = 600.0
+CHAPTER_PREVIEW_MIN_SECONDS = 3.0
+CHAPTER_PREVIEW_MAX_SECONDS = 90.0
+CHAPTER_PREVIEW_TAIL_WINDOW = 300.0
 
 CACHE_SCHEMA_VERSION = 1
 CACHE_SUBDIR = Path("meta") / "audio-themes"
@@ -83,6 +86,21 @@ _BODY_TITLE_RE = re.compile(
     r"aパート|bパート|cパート|アバン|本編|本篇|正片|次回予告|予告|预告)",
     re.IGNORECASE,
 )
+_PREVIEW_TITLE_RE = re.compile(
+    _CHAPTER_PREFIX
+    + r"(?:"
+    + r"\b(?:next\s+(?:episode|time)(?:\s+preview)?|preview|trailer)\b"
+    + r"(?:[\s\-_#.:：]+[0-9a-z]+)?"
+    + r"|(?:次回(?:予告|预告|預告)|下[一]?[集話话回]?(?:预告|預告|予告)|予告|预告|預告)"
+    + r"(?:[\s\-_#.:：]*[0-9a-z]+)?"
+    + r")"
+    + _CHAPTER_TRAIL,
+    re.IGNORECASE,
+)
+_STORY_CHAPTER_RE = re.compile(
+    r"(?:\b(?:part\s*[abc]|[abc][\s\-]*part|epilogue)\b|[abc]\s*パート|本編|本篇|正片|エピローグ)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -92,6 +110,7 @@ class ChapterResult:
     op_range: tuple[float, float] | None
     ed_range: tuple[float, float] | None
     catalog_complete: bool
+    preview_range: tuple[float, float] | None = None
 
 
 def search_windows(duration: float) -> tuple[tuple[float, float], tuple[float, float]] | None:
@@ -126,11 +145,14 @@ def probe_chapters(
 
     op_range: tuple[float, float] | None = None
     ed_range: tuple[float, float] | None = None
+    preview_candidate: tuple[float, float] | None = None
+    titled_chapters: list[tuple[float, float, str]] = []
     has_body_title = False
     valid_chapter_count = 0
 
     op_start_limit = min(duration * 0.5, CHAPTER_BOUNDARY_CAP_SECONDS)
     ed_end_floor = max(duration * 0.5, duration - CHAPTER_BOUNDARY_CAP_SECONDS)
+    preview_start_floor = max(duration * 0.5, duration - CHAPTER_PREVIEW_TAIL_WINDOW)
 
     for entry in raw_chapters:
         start_val = entry.get("start_time")
@@ -159,9 +181,16 @@ def probe_chapters(
         title = _normalize_chapter_title(title_obj)
         if not title:
             continue
+        titled_chapters.append((start, end, title))
         if _BODY_TITLE_RE.search(title):
             has_body_title = True
         span = end - start
+        if (
+            CHAPTER_PREVIEW_MIN_SECONDS <= span <= CHAPTER_PREVIEW_MAX_SECONDS
+            and start >= preview_start_floor
+            and _PREVIEW_TITLE_RE.search(title)
+        ):
+            preview_candidate = (start, end)
         if not (CHAPTER_MIN_SECONDS <= span <= CHAPTER_MAX_SECONDS):
             continue
         is_op = bool(_OP_TITLE_RE.search(title))
@@ -177,6 +206,20 @@ def probe_chapters(
         op_range = None
         ed_range = None
 
+    preview_range: tuple[float, float] | None = None
+    if preview_candidate is not None:
+        pv_start, pv_end = preview_candidate
+        has_post_preview_story = any(
+            ch_start >= pv_end - 0.1 and bool(_STORY_CHAPTER_RE.search(ch_title))
+            for ch_start, _, ch_title in titled_chapters
+        )
+        if not has_post_preview_story:
+            pv_end = duration
+        s_round = round(max(0.0, pv_start), 1)
+        e_round = round(min(duration, pv_end), 1)
+        if 0.0 <= s_round < e_round <= round(duration, 1):
+            preview_range = (s_round, e_round)
+
     both_found = op_range is not None and ed_range is not None
     single_structured = (
         (op_range is not None or ed_range is not None)
@@ -187,6 +230,7 @@ def probe_chapters(
         op_range=op_range,
         ed_range=ed_range,
         catalog_complete=both_found or single_structured,
+        preview_range=preview_range,
     )
 
 

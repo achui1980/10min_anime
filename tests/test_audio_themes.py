@@ -229,6 +229,66 @@ def test_probe_chapters_rejects_out_of_bounds_or_misplaced_chapters(
     )
 
 
+def test_probe_chapters_extracts_preview_and_extends_to_eof(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    chapters = [
+        {"start_time": "0.0", "end_time": "90.0", "tags": {"title": "OP"}},
+        {"start_time": "90.0", "end_time": "1310.0", "tags": {"title": "Part A"}},
+        {"start_time": "1310.0", "end_time": "1400.0", "tags": {"title": "ED"}},
+        {"start_time": "1400.4", "end_time": "1415.0", "tags": {"title": "次回予告"}},
+        {"start_time": "1415.0", "end_time": "1425.0", "tags": {"title": "Sponsor"}},
+    ]
+    monkeypatch.setattr(
+        ffmpeg,
+        "probe_chapters_json",
+        lambda path, *, ffprobe=ffmpeg.FFPROBE: chapters,
+    )
+    res = audio_themes.probe_chapters(tmp_path / "ep.mkv", 1425.0)
+    assert res.op_range == (0.0, 90.0)
+    assert res.ed_range == (1310.0, 1400.0)
+    assert res.catalog_complete is True
+    assert res.preview_range == (1400.4, 1425.0)
+
+
+def test_probe_chapters_keeps_preview_end_when_post_preview_story_chapter_follows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    chapters = [
+        {"start_time": "1310.0", "end_time": "1400.0", "tags": {"title": "ED"}},
+        {"start_time": "1400.0", "end_time": "1415.0", "tags": {"title": "Next Episode"}},
+        {"start_time": "1415.0", "end_time": "1440.0", "tags": {"title": "Part C"}},
+    ]
+    monkeypatch.setattr(
+        ffmpeg,
+        "probe_chapters_json",
+        lambda path, *, ffprobe=ffmpeg.FFPROBE: chapters,
+    )
+    res = audio_themes.probe_chapters(tmp_path / "ep.mkv", 1440.0)
+    assert res.preview_range == (1400.0, 1415.0)
+
+
+@pytest.mark.parametrize("bad_preview_title", ["Previewer", "Previewing", "Trailers", "犯罪予告"])
+def test_probe_chapters_rejects_preview_word_interior_false_positives(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_preview_title: str
+):
+    chapters = [
+        {"start_time": "0.0", "end_time": "90.0", "tags": {"title": "OP"}},
+        {"start_time": "90.0", "end_time": "1310.0", "tags": {"title": "Part A"}},
+        {"start_time": "1310.0", "end_time": "1400.0", "tags": {"title": "ED"}},
+        {"start_time": "1400.0", "end_time": "1420.0", "tags": {"title": bad_preview_title}},
+    ]
+    monkeypatch.setattr(
+        ffmpeg,
+        "probe_chapters_json",
+        lambda path, *, ffprobe=ffmpeg.FFPROBE: chapters,
+    )
+    res = audio_themes.probe_chapters(tmp_path / "ep.mkv", 1425.0)
+    assert res.op_range == (0.0, 90.0)
+    assert res.ed_range == (1310.0, 1400.0)
+    assert res.preview_range is None
+
+
 def test_probe_chapters_json_uses_devnull_without_nostdin_and_propagates_binary_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

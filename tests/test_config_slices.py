@@ -439,3 +439,48 @@ def test_credits_auto_detect_is_excluded_from_stage_slices(tmp_path: Path):
     )
     assert _payloads(base) == _payloads(toggled)
 
+
+def test_preview_range_only_enters_ingest_slice_when_non_none(tmp_path: Path):
+    from tenmin.config import CreditsConfig
+
+    base_cfg = ProjectConfig(
+        show="测试",
+        slug="demo",
+        episodes=[EpisodeConfig(number=1, video=Path("e01.mp4"))],
+    ).bind_root(tmp_path)
+    ingest_default = json.loads(slice_payload(base_cfg, "ingest", base_cfg.episodes[0]))
+    render_default = json.loads(slice_payload(base_cfg, "render", base_cfg.episodes[0]))
+    assert "default_preview_range" not in ingest_default["credits"]
+    assert "preview_range" not in ingest_default["episode"]
+    assert "preview_range" not in render_default["episode"]
+
+    ep_set_cfg = base_cfg.model_copy(
+        update={
+            "episodes": [
+                EpisodeConfig(
+                    number=1,
+                    video=Path("e01.mp4"),
+                    preview_range=(1405.2, 1425.0),
+                )
+            ]
+        }
+    )
+    assert _changed(base_cfg, ep_set_cfg) == {"ingest"}
+
+    set_cfg = ep_set_cfg.model_copy(
+        update={"credits": CreditsConfig(default_preview_range=(1400.0, None))}
+    )
+    assert _changed(base_cfg, set_cfg) == {"ingest"}
+
+    ingest_set = json.loads(slice_payload(set_cfg, "ingest", set_cfg.episodes[0]))
+    timeline_set = json.loads(slice_payload(set_cfg, "timeline", set_cfg.episodes[0]))
+    audio_set = json.loads(slice_payload(set_cfg, "audio", set_cfg.episodes[0]))
+    render_set = json.loads(slice_payload(set_cfg, "render", set_cfg.episodes[0]))
+
+    assert ingest_set["credits"]["default_preview_range"] == [1400.0, None]
+    assert ingest_set["episode"]["preview_range"] == [1405.2, 1425.0]
+    assert "preview_range" not in timeline_set["episode"]
+    assert "preview_range" not in audio_set["episode"]
+    assert "preview_range" not in render_set["episode"]
+
+

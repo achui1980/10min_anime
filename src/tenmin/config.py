@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import difflib
+import math
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -28,6 +29,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from tenmin.models import STRENGTH_MAX, STRENGTH_MIN
 
 
+def _reject_bool_in_range(value: Any) -> Any:
+    if isinstance(value, (list, tuple)) and any(isinstance(item, bool) for item in value):
+        raise ValueError(f"区间 {value} 的端点不能是布尔值")
+    return value
+
+
 def _validate_credit_range(value: tuple[float, float] | None) -> tuple[float, float] | None:
     """OP/ED 区间必须是 [start, end) 且 start < end、都不为负。
 
@@ -37,6 +44,8 @@ def _validate_credit_range(value: tuple[float, float] | None) -> tuple[float, fl
     if value is None:
         return None
     start, end = value
+    if not (math.isfinite(start) and math.isfinite(end)):
+        raise ValueError(f"区间 {value} 必须是有限数值")
     if start < 0 or end < 0:
         raise ValueError(f"区间 {value} 不能含负数，时间轴从 0 秒开始")
     if start >= end:
@@ -49,14 +58,16 @@ def _validate_open_credit_range(
 ) -> tuple[float, float | None] | None:
     """终点允许 None（= 到片尾）的区间校验。
 
-    只给项目级的 ED 默认值用：片长逐集不同（实测 1315.94-1510.0 秒），而 ED 起点
-    是稳定结构，所以必须能只钉起点。OP 刻意**不**享受这条 —— OP 的终点不是片尾，
-    写成 None 会让 OP 区间吞掉整集（signals 把全片当 credits 扣掉、
-    in_credit_window 对全片放开激进规则），那个脚枪要在加载期就挡住。
+    给片尾区间（项目级的 ED 默认值、逐集或项目级的下集预告区间）用：片长逐集不同
+    （实测 1315.94-1510.0 秒），而片尾起点是稳定结构，所以允许只钉起点。OP 刻意
+    **不**享受这条 —— OP 的终点不是片尾，写成 None 会让 OP 区间吞掉整集（signals 把
+    全片当 credits 扣掉、in_credit_window 对全片放开激进规则），那个脚枪要在加载期就挡住。
     """
     if value is None:
         return None
     start, end = value
+    if not math.isfinite(start):
+        raise ValueError(f"区间 {value} 必须是有限数值")
     if start < 0:
         raise ValueError(f"区间 {value} 不能含负数，时间轴从 0 秒开始")
     if end is None:
@@ -82,6 +93,8 @@ class EpisodeConfig(StrictModel):
     video: Path | None = None
     op_range: tuple[float, float] | None = None
     ed_range: tuple[float, float] | None = None
+    # 片尾下集预告区间，支持 [start, end] 或 [start, null]（null = 直达片尾）。
+    preview_range: tuple[float, float | None] | None = None
     # 这一集的画面上有没有烧进去的字幕。None = 跟随项目级的 ocr.enabled；写 true/false
     # 就只管这一集（同一部番里混着别的字幕组片源时用）。判定只有一个入口：
     # ProjectConfig.hardsub_enabled。
@@ -93,6 +106,18 @@ class EpisodeConfig(StrictModel):
         cls, value: tuple[float, float] | None
     ) -> tuple[float, float] | None:
         return _validate_credit_range(value)
+
+    @field_validator("preview_range", mode="before")
+    @classmethod
+    def _reject_preview_bool(cls, value: Any) -> Any:
+        return _reject_bool_in_range(value)
+
+    @field_validator("preview_range")
+    @classmethod
+    def _check_preview_range(
+        cls, value: tuple[float, float | None] | None
+    ) -> tuple[float, float | None] | None:
+        return _validate_open_credit_range(value)
 
     @property
     def has_source(self) -> bool:
@@ -291,6 +316,8 @@ class CreditsConfig(StrictModel):
     default_op_range: tuple[float, float] | None = None
     # 终点可以写 null，表示「到片尾」——片长逐集不同，而 ED 起点是稳定结构。
     default_ed_range: tuple[float, float | None] | None = None
+    # 项目级默认下集预告区间，同样允许终点写 null 直达片尾。
+    default_preview_range: tuple[float, float | None] | None = None
     # 手填区间两侧各留这么多秒余量。staff 名单常常比肉眼判断的「OP 结束」再多跑
     # 几秒，而手填值是按秒估的；实测 saijo2/E01 的 staff 行落在 [281,368] 内，
     # 5 秒余量足够吸收「按整秒估」带来的偏差，又不至于把真台词卷进来。
@@ -303,7 +330,12 @@ class CreditsConfig(StrictModel):
     ) -> tuple[float, float] | None:
         return _validate_credit_range(value)
 
-    @field_validator("default_ed_range")
+    @field_validator("default_ed_range", "default_preview_range", mode="before")
+    @classmethod
+    def _reject_default_open_bool(cls, value: Any) -> Any:
+        return _reject_bool_in_range(value)
+
+    @field_validator("default_ed_range", "default_preview_range")
     @classmethod
     def _check_default_ed(
         cls, value: tuple[float, float | None] | None

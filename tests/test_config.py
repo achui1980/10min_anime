@@ -1053,3 +1053,43 @@ def test_credits_auto_detect_defaults_true_and_accepts_bool(tmp_path: Path):
     cfg_off = load_project(yaml_path)
     assert cfg_off.credits.auto_detect is False
 
+
+def test_preview_range_accepts_closed_and_open_end_and_rejects_inverted(tmp_path: Path):
+    assert EpisodeConfig(number=1).preview_range is None
+    assert CreditsConfig().default_preview_range is None
+
+    ep_closed = EpisodeConfig(number=1, preview_range=(1400.2, 1425.0))
+    assert ep_closed.preview_range == (1400.2, 1425.0)
+
+    ep_open = EpisodeConfig(number=1, preview_range=(1400.2, None))
+    assert ep_open.preview_range == (1400.2, None)
+
+    credits = CreditsConfig(default_preview_range=(1410.0, None))
+    assert credits.default_preview_range == (1410.0, None)
+
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 测试番\nslug: demo\n"
+        "credits:\n  default_preview_range: [1400.0, null]\n"
+        "episodes:\n  - number: 1\n    video: e01.mp4\n    preview_range: [1405.2, null]\n",
+        encoding="utf-8",
+    )
+    loaded = load_project(yaml_path)
+    assert loaded.credits.default_preview_range == (1400.0, None)
+    assert loaded.episodes[0].preview_range == (1405.2, None)
+
+    for bad_range in [
+        (1425.0, 1400.0),
+        (1400.0, 1400.0),
+        (-1.0, 1400.0),
+        (float("nan"), None),
+        (1400.0, float("inf")),
+        (True, None),
+        (0.0, True),
+    ]:
+        with pytest.raises(ValidationError):
+            EpisodeConfig(number=1, preview_range=bad_range)
+        with pytest.raises(ValidationError):
+            CreditsConfig(default_preview_range=bad_range)
+
+

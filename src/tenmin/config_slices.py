@@ -136,8 +136,8 @@ _SUBCONFIGS = frozenset(
 )
 
 
-def _episode_payload(episode: EpisodeConfig) -> dict[str, Any]:
-    """本集配置的切片内容。`hardsub` 没写（None）时整个键不出现。
+def _episode_payload(episode: EpisodeConfig, *, stage: str) -> dict[str, Any]:
+    """本集配置的切片内容。`hardsub` 没写（None）时整个键不出现；`preview_range` 仅在非空时进 ingest。
 
     EPISODE 记号挂在 ingest、timeline、audio、render 四个阶段上。hardsub 是后加的字段，
     如果 None 也照常写成 `"hardsub": null`，升级之后每一集这四份切片都会多出一行而被改写，
@@ -145,11 +145,14 @@ def _episode_payload(episode: EpisodeConfig) -> dict[str, Any]:
     None 让没用这个字段的项目切片逐字节不变；真写了 true/false 时它照常进切片，而 EPISODE
     记号同时挂在 timeline / audio / render 的切片上，所以这一集的 ingest 与这三个阶段都会
     跟着重跑（后三个是陪跑，代价就是这一集一次）。「跟随项目级 ocr.enabled」那一半由
-    ingest 切片里的 ocr 子配置负责。
+    ingest 切片里的 ocr 子配置负责。`preview_range` 只由 ingest 读取并固化到对白轨，
+    因此其它三个阶段一律剥除该键，避免写回预告区间时连带触发成片重渲染。
     """
     dumped = episode.model_dump(mode="json")
     if episode.hardsub is None:
         del dumped["hardsub"]
+    if episode.preview_range is None or stage != "ingest":
+        del dumped["preview_range"]
     return dumped
 
 
@@ -172,7 +175,7 @@ def slice_payload(cfg: ProjectConfig, stage: str, episode: EpisodeConfig | None)
         if entry == EPISODE:
             if episode is None:
                 raise ValueError(f"{stage} 阶段的切片含本集配置，必须给 episode")
-            data[EPISODE] = _episode_payload(episode)
+            data[EPISODE] = _episode_payload(episode, stage=stage)
         elif "." in entry:
             top, leaf = entry.split(".", 1)
             data.setdefault(top, {})[leaf] = dumped[top][leaf]
@@ -184,6 +187,12 @@ def slice_payload(cfg: ProjectConfig, stage: str, episode: EpisodeConfig | None)
             }
         else:
             data[entry] = dumped[entry]
+    if (
+        "credits" in data
+        and isinstance(data["credits"], dict)
+        and cfg.credits.default_preview_range is None
+    ):
+        data["credits"].pop("default_preview_range", None)
     return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
 
 
