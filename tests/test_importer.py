@@ -1722,7 +1722,7 @@ async def test_import_auto_detect_chapters_reference_gating_hybrid_and_foreign_e
     await build_import_plan(load_project(yaml_off), dir_chap, provider_factory=_no_llm)
     assert probed == []
 
-    # 2b. default_op_range 生效
+    # 2b. default_op_range 生效：跳过音频指纹提取；default_preview_range 未填时仅探测一次章节预告，填了则完全跳过
     yaml_def = tmp_path / "proj_def" / "project.yaml"
     yaml_def.parent.mkdir()
     yaml_def.write_text(
@@ -1730,9 +1730,20 @@ async def test_import_auto_detect_chapters_reference_gating_hybrid_and_foreign_e
         encoding="utf-8",
     )
     await build_import_plan(load_project(yaml_def), dir_chap, provider_factory=_no_llm)
+    assert [p.name for p in probed] == ["Show E01.mkv"]
+    probed.clear()
+
+    yaml_def_both = tmp_path / "proj_def_both" / "project.yaml"
+    yaml_def_both.parent.mkdir()
+    yaml_def_both.write_text(
+        "show: 才女的侍从\nslug: def-both\ncredits:\n"
+        "  default_op_range: [10, 100]\n  default_preview_range: [1410, null]\nepisodes: []\n",
+        encoding="utf-8",
+    )
+    await build_import_plan(load_project(yaml_def_both), dir_chap, provider_factory=_no_llm)
     assert probed == []
 
-    # 2c. 目录发现双侧参考截图 op.png + ed.png
+    # 2c. 目录发现双侧参考截图 op.png + ed.png：跳过音频指纹提取；default_preview_range 未填时探测一次章节预告，填了则跳过
     dir_both_refs = tmp_path / "in_both_refs"
     dir_both_refs.mkdir()
     (dir_both_refs / "Show E01.mkv").write_bytes(b"v1")
@@ -1746,6 +1757,9 @@ async def test_import_auto_detect_chapters_reference_gating_hybrid_and_foreign_e
         lambda video, ref, *, start, end, ffmpeg_path: av_match.Match(time=start + 10.0, distance=0),
     )
     await build_import_plan(load_project(yaml_chap), dir_both_refs, provider_factory=_no_llm)
+    assert [p.name for p in probed] == ["Show E01.mkv"]
+    probed.clear()
+    await build_import_plan(load_project(yaml_def_both), dir_both_refs, provider_factory=_no_llm)
     assert probed == []
 
     # 3. 单侧手工截图（目录仅有 op.png）+ 跨集音频确认缺席 / 异片混入防护 / 章节探测报错回落音频
@@ -1947,3 +1961,175 @@ async def test_import_auto_detect_skips_source_duration_for_cached_registered_ep
     op_w, ed_w = write
     assert op_w is not None and abs(op_w[0] - 15.0) <= 2.0
     assert ed_w is not None and abs(ed_w[0] - 1305.0) <= 2.0
+
+
+@pytest.mark.asyncio
+async def test_import_detects_preview_range_zero_writes_on_dry_run_and_writes_on_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tenmin.ingest import audio_themes
+
+    srt_with_preview = (
+        "1\n00:01:00,000 --> 00:01:05,000\n正片开场台词\n\n"
+        "2\n00:23:35,400 --> 00:23:48,200\n新手冒险家上路要多小心喔\n\n"
+        "3\n00:23:56,040 --> 00:23:58,200\n下一集，冒险家出道\n"
+    )
+    srt_without_preview = "1\n00:01:00,000 --> 00:01:05,000\n无预告正片收尾\n"
+
+    in_dir = tmp_path / "incoming"
+    in_dir.mkdir()
+    for ep, text in (
+        (1, srt_with_preview),
+        (2, srt_with_preview),
+        (3, srt_with_preview),
+        (4, srt_without_preview),
+        (5, srt_with_preview),
+    ):
+        (in_dir / f"Show - E{ep:02d}.mkv").write_bytes(f"v{ep}".encode("ascii"))
+        (in_dir / f"Show - E{ep:02d}.srt").write_text(text, encoding="utf-8")
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    yaml_path = proj_dir / "project.yaml"
+    yaml_path.write_text(
+        "show: 乱世千金\nslug: niya\nepisodes:\n"
+        "  # E02 已预填人工 OP/ED、未填 preview_range → 仍检测并补写 preview_range，且提示切片变更\n"
+        "  - number: 2\n    op_range: [10, 100]\n    ed_range: [1320, 1410]\n"
+        "  # E03 已预填人工 preview_range → 即使 OP/ED 探测到章节预告也绝不覆盖、preview_write 为 None\n"
+        "  - number: 3\n    preview_range: [1430.0, null]\n"
+        "  # E05 已预填全套 OP/ED 与 preview_range → 完全不探测章节\n"
+        "  - number: 5\n    op_range: [10, 100]\n    ed_range: [1320, 1410]\n"
+        "    preview_range: [1428.0, 1445.0]\n",
+        encoding="utf-8",
+    )
+    before_bytes = yaml_path.read_bytes()
+
+    duration_calls: list[int] = []
+    chapter_calls: list[str] = []
+
+    def spy_duration(cfg, ep):
+        duration_calls.append(ep.number)
+        return 1445.0
+
+    def fake_chapters(video, duration, *, ffprobe_path):
+        chapter_calls.append(Path(video).name)
+        if Path(video).name in {"Show - E02.mkv", "Show - E03.mkv"}:
+            return audio_themes.ChapterResult(
+                None, None, False, preview_range=(1434.5, 1445.0)
+            )
+        return audio_themes.ChapterResult(None, None, False, preview_range=None)
+
+    monkeypatch.setattr("tenmin.importer._source_duration", spy_duration)
+    monkeypatch.setattr(audio_themes, "probe_chapters", fake_chapters)
+    monkeypatch.setattr(
+        audio_themes,
+        "extract_fingerprint",
+        lambda ep, video, duration, *, ffmpeg_path: None,
+    )
+
+    cfg = load_project(yaml_path)
+    plan = await build_import_plan(cfg, in_dir, provider_factory=_no_llm)
+
+    # 1. --dry-run / build_import_plan 阶段零磁盘写入
+    assert yaml_path.read_bytes() == before_bytes
+    assert not (proj_dir / "srt").exists()
+    assert not (proj_dir / "meta").exists()
+    # 每个待导入候选最多探测一次片长；E05 全套人工区间齐备，完全不探测章节
+    assert sorted(duration_calls) == [1, 2, 3, 4, 5]
+    assert sorted(chapter_calls) == [
+        "Show - E01.mkv",
+        "Show - E02.mkv",
+        "Show - E03.mkv",
+        "Show - E04.mkv",
+    ]
+
+    by_ep = {item.number: item for item in plan.items}
+    # E01：字幕锚点检出下集预告
+    assert by_ep[1].ranges.preview_range == (1436.0, 1445.0)
+    assert by_ep[1].ranges.preview_source == "subtitle"
+    assert by_ep[1].ranges.preview_write == (1436.0, 1445.0)
+    assert by_ep[1].invalidates_outputs is False
+
+    # E02：已有预填 OP/ED（write is None），但容器章节预告胜出并写入 preview_write，触发预填切片变更提示
+    assert by_ep[2].ranges.write is None
+    assert by_ep[2].ranges.preview_range == (1434.5, 1445.0)
+    assert by_ep[2].ranges.preview_source == "chapter"
+    assert by_ep[2].ranges.preview_write == (1434.5, 1445.0)
+    assert by_ep[2].invalidates_outputs is True
+
+    # E03：已有预填 preview_range: [1430.0, null]，解析展示为 (1430.0, 1445.0)，preview_write 为 None
+    assert by_ep[3].ranges.preview_range == (1430.0, 1445.0)
+    assert by_ep[3].ranges.preview_source is None
+    assert by_ep[3].ranges.preview_write is None
+
+    # E04：无下集预告，保持全部为 None
+    assert by_ep[4].ranges.preview_range is None
+    assert by_ep[4].ranges.preview_source is None
+    assert by_ep[4].ranges.preview_write is None
+
+    # 2. render_preview：有预告的集展示「下集预告」，无预告的集不增加「下集预告」行
+    preview_lines = render_preview(plan)
+    preview_text = "\n".join(preview_lines)
+    assert "下集预告：1436.0–1445.0 秒（字幕推断）" in preview_text
+    assert "下集预告：1434.5–1445.0 秒（章节标记）" in preview_text
+    assert "下集预告：1430.0–1445.0 秒" in preview_text
+    e04_idx = next(i for i, ln in enumerate(preview_lines) if "E04  视频：" in ln)
+    e05_idx = next(i for i, ln in enumerate(preview_lines) if "E05  视频：" in ln)
+    assert all("下集预告" not in ln for ln in preview_lines[e04_idx:e05_idx])
+    assert any("E02" in ln and "重跑" in ln for ln in preview_lines)
+    assert not any("E05" in ln and "重跑" in ln for ln in preview_lines)
+
+    # 3. apply_import_plan：写入 E01/E02 的 preview_range，保留 E03 原手填开区间 [1430.0, null] 及 E04 的 None
+    updated = apply_import_plan(cfg, plan)
+    reloaded = load_project(yaml_path)
+    assert updated == reloaded
+    ep_map = {e.number: e for e in reloaded.episodes}
+    assert ep_map[1].preview_range == (1436.0, 1445.0)
+    assert ep_map[2].op_range == (10.0, 100.0)
+    assert ep_map[2].ed_range == (1320.0, 1410.0)
+    assert ep_map[2].preview_range == (1434.5, 1445.0)
+    assert ep_map[3].preview_range == (1430.0, None)
+    assert ep_map[4].preview_range is None
+
+    # 4. 配置了 default_preview_range（含超界如 [1500.0, null]）或片长未知时，preview_write 一律为 None
+    def_dir = tmp_path / "proj_default_pv"
+    def_dir.mkdir()
+    def_yaml = def_dir / "project.yaml"
+    def_yaml.write_text(
+        "show: 乱世千金\nslug: niya-def\ncredits:\n"
+        "  default_preview_range: [1432.0, null]\nepisodes: []\n",
+        encoding="utf-8",
+    )
+    single_in = tmp_path / "single_in"
+    single_in.mkdir()
+    (single_in / "Show - E01.mkv").write_bytes(b"v1")
+    (single_in / "Show - E01.srt").write_text(srt_with_preview, encoding="utf-8")
+
+    plan_def = await build_import_plan(load_project(def_yaml), single_in, provider_factory=_no_llm)
+    assert plan_def.items[0].ranges.preview_range == (1432.0, 1445.0)
+    assert plan_def.items[0].ranges.preview_source is None
+    assert plan_def.items[0].ranges.preview_write is None
+    applied_def = apply_import_plan(load_project(def_yaml), plan_def)
+    assert applied_def.episodes[0].preview_range is None
+
+    # 超界 default_preview_range ([1500.0, null] > 1445.0s) 同样不触发自动检测或写回
+    oob_yaml = tmp_path / "proj_oob_pv" / "project.yaml"
+    oob_yaml.parent.mkdir()
+    oob_yaml.write_text(
+        "show: 乱世千金\nslug: niya-oob\ncredits:\n"
+        "  default_preview_range: [1500.0, null]\nepisodes: []\n",
+        encoding="utf-8",
+    )
+    plan_oob = await build_import_plan(load_project(oob_yaml), single_in, provider_factory=_no_llm)
+    assert plan_oob.items[0].ranges.preview_range is None
+    assert plan_oob.items[0].ranges.preview_source is None
+    assert plan_oob.items[0].ranges.preview_write is None
+
+    # 片长未知时，绝不生成 preview_write
+    monkeypatch.setattr("tenmin.importer._source_duration", lambda cfg, ep: None)
+    unk_yaml = tmp_path / "proj_unk_pv" / "project.yaml"
+    unk_yaml.parent.mkdir()
+    unk_yaml.write_text("show: 乱世千金\nslug: niya-unk\nepisodes: []\n", encoding="utf-8")
+    plan_unk = await build_import_plan(load_project(unk_yaml), single_in, provider_factory=_no_llm)
+    assert plan_unk.items[0].ranges.duration is None
+    assert plan_unk.items[0].ranges.preview_write is None

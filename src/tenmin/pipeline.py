@@ -1035,7 +1035,12 @@ def _write_back_episode(
         and entry.preview_range is not None
         and target.get("preview_range") is None
     ):
-        pv_seq = CommentedSeq(list(entry.preview_range))
+        pv_seq = CommentedSeq(
+            [
+                round(entry.preview_range[0], 1),
+                round(entry.preview_range[1], 1) if entry.preview_range[1] is not None else None,
+            ]
+        )
         pv_seq.fa.set_flow_style()
         target["preview_range"] = pv_seq
     dump_round_trip(yaml_path, round_trip, data)

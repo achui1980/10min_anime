@@ -5189,10 +5189,10 @@ def test_register_episode_supports_independent_preview_range(tmp_path: Path):
     with pytest.raises(ValueError):
         register_episode(cfg, episode=1, srt=None, video=v1, preview_range=(1425.0, 1400.0))
 
-    # 新集允许单独传 preview_range，不受 op/ed 成对校验影响
-    cfg = register_episode(cfg, episode=1, srt=None, video=v1, preview_range=(1400.2, 1425.0))
+    # 新集允许单独传 preview_range，不受 op/ed 成对校验影响；落盘时有限端点统一规范到 0.1 秒精度
+    cfg = register_episode(cfg, episode=1, srt=None, video=v1, preview_range=(1400.24, 1425.04))
     ep1 = next(e for e in cfg.episodes if e.number == 1)
-    assert ep1.preview_range == (1400.2, 1425.0)
+    assert ep1.preview_range == (1400.24, 1425.04)
 
     # 已有预填 op_range/ed_range 的集仍允许补写未填的 preview_range，且不覆盖再次登记时已有的 preview_range
     cfg = register_episode(cfg, episode=2, srt=None, video=v2, preview_range=(1405.5, 1430.0))

@@ -934,3 +934,30 @@ def test_real_lavfi_chapters_and_audio_theme_alignment(tmp_path: Path):
     assert ed1 is not None and ed1 == pytest.approx((120.0, 180.0), abs=1.5)
     assert op2 is not None and op2 == pytest.approx((22.0, 82.0), abs=1.5)
     assert ed2 is not None and ed2 == pytest.approx((132.0, 192.0), abs=1.5)
+
+
+@pytest.mark.render
+def test_probe_chapters_reads_preview_chapter_from_real_ffmetadata_container(tmp_path: Path):
+    if shutil.which(ffmpeg.FFMPEG) is None or shutil.which(ffmpeg.FFPROBE) is None:
+        pytest.skip("需要本地安装 ffmpeg 与 ffprobe")
+
+    duration = 200.0
+    pcm = _synth_melody_pcm(duration, seed=303, sample_rate=8000)
+    ffmeta = (
+        ";FFMETADATA1\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=40000\ntitle=OP\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=40000\nEND=125000\ntitle=Part A\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=125000\nEND=185000\ntitle=ED\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=185400\nEND=195000\ntitle=次回予告\n"
+    )
+    mkv = tmp_path / "preview_chapters.mkv"
+    _mux_synthetic_episode(mkv, pcm, duration=duration, ffmetadata_text=ffmeta)
+
+    probed_dur = ffmpeg.probe_duration(mkv)
+    assert probed_dur == pytest.approx(duration, abs=0.5)
+
+    chap = audio_themes.probe_chapters(mkv, probed_dur)
+    assert chap.op_range == pytest.approx((0.0, 40.0), abs=0.1)
+    assert chap.ed_range == pytest.approx((125.0, 185.0), abs=0.1)
+    assert chap.catalog_complete is True
+    assert chap.preview_range == (185.4, round(probed_dur, 1))

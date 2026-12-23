@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from tenmin.ingest.preview import (
@@ -190,3 +192,213 @@ def test_rejects_mismatched_episode_number_and_conversational_false_positives():
         is None
     )
     assert round_preview_range((1425.0, 1425.0), duration=1425.0) is None
+
+
+def test_handles_real_ocr_quirks_ellipsis_question_card_spaced_next_and_split_header():
+    # 1. 《FX战士久留美》E02 真实 OCR：括号集号标题自身带省略号与问号 (第三話 舌一定得停損嗎…？)
+    fx_e02_cues = [
+        RawCue(idx=1, start=1400.92, end=1403.42, text="真的很多管閒事呢"),
+        RawCue(idx=2, start=1403.42, end=1415.18, text="(第三話 舌一定得停損嗎…？)\n你聽懂了嗎 強制平倉君"),
+    ]
+    assert detect_preview_range(
+        fx_e02_cues, duration=1425.1, episode=2, ed_range=(1310.0, 1400.5)
+    ) == (1400.9, 1425.1)
+
+    # 2. 《乱世千金》E01 真实 OCR：「下 一集,王都的工作」中间多识别出一个空格
+    niya_e01_cues = [
+        RawCue(idx=1, start=1421.69, end=1424.69, text="笑不出來啊,但還能走下去"),
+        RawCue(idx=2, start=1436.71, end=1439.71, text="下 一集,王都的工作"),
+    ]
+    assert detect_preview_range(
+        niya_e01_cues, duration=1445.1, episode=1, ed_range=(1344.0, 1434.0)
+    ) == (1436.7, 1445.1)
+
+    # 3. 《药屋少女的呢喃 S3》E08 原始 OCR：「第57話\n下集问题重車」被拆成双行，且退化短推断 ED 不遮蔽预告自身
+    kusu_e08_cues = [
+        RawCue(idx=1, start=1433.68, end=1436.68, text="第57話\n下集问题重車"),
+    ]
+    assert detect_preview_range(
+        kusu_e08_cues, duration=1440.1, episode=8, ed_range=(1405.0, 1432.0)
+    ) == (1433.7, 1440.1)
+    assert detect_preview_range(
+        kusu_e08_cues, duration=1440.1, episode=8, ed_range=(1433.68, 1436.68)
+    ) == (1433.7, 1440.1)
+
+
+def _locate_real_work_dir(repo_root: Path | None = None) -> Path | None:
+    """定位本地 work/ 样本目录（支持主仓直跑或 git worktree 共享主仓 work/；不存在返回 None）。"""
+    import subprocess
+    from pathlib import Path as _Path
+
+    base = repo_root if repo_root is not None else _Path(__file__).resolve().parent.parent
+    direct = base / "work"
+    if direct.is_dir():
+        return direct
+    if repo_root is not None:
+        return None
+    try:
+        common = subprocess.check_output(
+            ["git", "-C", str(base), "rev-parse", "--git-common-dir"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    candidate = (_Path(base) / common).resolve().parent / "work"
+    return candidate if candidate.is_dir() else None
+
+
+def test_locate_real_work_dir_returns_none_when_absent(tmp_path: Path):
+    assert _locate_real_work_dir(tmp_path) is None
+
+
+def test_real_work_episodes_preview_detection_and_c_part_preservation():
+    import json
+    from pathlib import Path
+
+    from tenmin.ingest.normalize import build_track
+
+    work_dir = _locate_real_work_dir()
+    if work_dir is None:
+        pytest.skip("本地 work/ 目录不存在，自动跳过真实番剧回归测试")
+
+    checked = 0
+
+    def _pick_srt(show_dir: Path, ep: int) -> tuple[Path, str] | None:
+        for suffix, kind in (
+            (f"E{ep:02d}.ocr.corrected.srt", "ocr"),
+            (f"E{ep:02d}.ocr.srt", "ocr"),
+            (f"E{ep:02d}.srt", "srt"),
+        ):
+            p = show_dir / "srt" / suffix
+            if p.is_file():
+                return p, kind
+        return None
+
+    def _ep_duration(show_dir: Path, ep: int, fallback: float) -> float:
+        dpath = show_dir / "01_dialogue" / f"E{ep:02d}.dialogue.json"
+        if dpath.is_file():
+            return float(json.loads(dpath.read_text(encoding="utf-8"))["duration"])
+        return fallback
+
+    # 1. FX战士久留美：E01–E11 均精准检出 1400.2–1401.2s 起点的下集预告小课堂，大结局 E12 返回 None
+    fx_dir = work_dir / "fx"
+    if fx_dir.is_dir():
+        for ep in range(1, 13):
+            picked = _pick_srt(fx_dir, ep)
+            if picked is None:
+                continue
+            srt_path, kind = picked
+            dur = _ep_duration(fx_dir, ep, 1425.1)
+            ed = (1310.0, 1400.5) if ep <= 11 else None
+            track = build_track(
+                srt_path, episode=ep, source=kind, show_title="FX战士久留美",
+                ed_range=ed, duration=dur,
+            )
+            checked += 1
+            if ep <= 11:
+                assert track.preview_range is not None, f"fx E{ep:02d} 未检出下集预告"
+                assert 1400.0 <= track.preview_range[0] <= 1401.5
+                assert track.preview_range[1] == round(dur, 1)
+                assert all(
+                    ln.kind in ("credits", "noise")
+                    for ln in track.lines
+                    if ln.start >= track.preview_range[0]
+                )
+            else:
+                assert track.preview_range is None
+
+    # 2. 乱世千金：E01–E11 均检出 ~1436s 下集预告，且 E03/E08/E11 的 ED 后正片 C 段台词 100% 保留为 dialogue
+    niya_dir = work_dir / "niya"
+    if niya_dir.is_dir():
+        c_part_anchors = {
+            3: "学院生活即将开始",
+            8: "你快回去啦",
+            11: "新手冒险家上路要多小心喔",
+        }
+        for ep in range(1, 12):
+            picked = _pick_srt(niya_dir, ep)
+            if picked is None:
+                continue
+            srt_path, kind = picked
+            dur = _ep_duration(niya_dir, ep, 1445.1)
+            track = build_track(
+                srt_path, episode=ep, source=kind, show_title="乱世千金",
+                ed_range=(1323.0, 1413.0), duration=dur,
+            )
+            checked += 1
+            assert track.preview_range is not None, f"niya E{ep:02d} 未检出下集预告"
+            assert 1435.5 <= track.preview_range[0] <= 1437.0
+            if ep in c_part_anchors:
+                phrase = c_part_anchors[ep]
+                assert any(
+                    phrase in ln.text and ln.kind == "dialogue" for ln in track.lines
+                ), f"niya E{ep:02d} 误伤了 C 段台词：{phrase}"
+
+    # 3. 学生会也有洞：E01–E12 均检出末尾 5s 下集预告，且 E08/E10 紧贴预告前结束的 C 段末句完整保留
+    seitokai_dir = work_dir / "seitokai"
+    if seitokai_dir.is_dir():
+        tight_c_parts = {
+            8: "精神真好呢",
+            10: "我也不知道",
+        }
+        for ep in range(1, 13):
+            picked = _pick_srt(seitokai_dir, ep)
+            if picked is None:
+                continue
+            srt_path, kind = picked
+            dur = _ep_duration(seitokai_dir, ep, 1426.0)
+            track = build_track(
+                srt_path, episode=ep, source=kind, show_title="学生会也有洞",
+                duration=dur,
+            )
+            checked += 1
+            assert track.preview_range is not None, f"seitokai E{ep:02d} 未检出下集预告"
+            assert dur - 6.0 <= track.preview_range[0] <= dur - 4.0
+            if ep in tight_c_parts:
+                phrase = tight_c_parts[ep]
+                assert any(
+                    phrase in ln.text and ln.kind == "dialogue" for ln in track.lines
+                ), f"seitokai E{ep:02d} 误伤了紧邻预告的 C 段台词：{phrase}"
+
+    # 4. 药屋少女的呢喃 S3：有下集标题卡的集检出末尾预告（含 E08 原始双行 OCR），大结局 E12 返回 None
+    kusu_dir = work_dir / "kusuriya3"
+    if kusu_dir.is_dir():
+        for ep in range(1, 13):
+            picked = _pick_srt(kusu_dir, ep)
+            if picked is None:
+                continue
+            srt_path, kind = picked
+            dur = _ep_duration(kusu_dir, ep, 1440.1)
+            track = build_track(
+                srt_path, episode=ep, source=kind, show_title="药屋少女的呢喃 第三季",
+                duration=dur,
+            )
+            checked += 1
+            if ep == 12:
+                assert track.preview_range is None
+            elif ep != 7:
+                assert track.preview_range is not None, f"kusuriya3 E{ep:02d} 未检出下集预告"
+                assert 1433.0 <= track.preview_range[0] <= 1436.5
+        raw_e08 = kusu_dir / "srt" / "E08.ocr.srt"
+        if raw_e08.is_file():
+            raw_track = build_track(
+                raw_e08, episode=8, source="ocr", duration=_ep_duration(kusu_dir, 8, 1440.1)
+            )
+            assert raw_track.preview_range == (1433.7, 1440.1)
+
+    # 5. 恶女 E11：ED 后反派悬念正片 C 段无下集预告，返回 None 且台词完整保留
+    akujo_srt = work_dir / "akujo" / "srt" / "E11.ocr.srt"
+    if akujo_srt.is_file():
+        dur = _ep_duration(work_dir / "akujo", 11, 1430.0)
+        track_akujo = build_track(
+            akujo_srt, episode=11, source="ocr", ed_range=(1320.0, 1415.0), duration=dur
+        )
+        checked += 1
+        assert track_akujo.preview_range is None
+        assert any(
+            "百姓的心声" in ln.text and ln.kind == "dialogue" for ln in track_akujo.lines
+        )
+
+    if checked == 0:
+        pytest.skip("本地 work/ 下未找到目标样本字幕，自动跳过")

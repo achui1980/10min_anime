@@ -11,6 +11,7 @@ from tenmin.ingest import clean
 from tenmin.ingest.srt_parser import RawCue
 
 MIN_EPISODE_DURATION = 180.0
+MIN_REGULAR_ED_SECONDS = 30.0
 TAIL_PREVIEW_WINDOW_SECONDS = 60.0
 TAIL_MIN_DURATION_RATIO = 0.75
 SHORT_CUE_TAIL_WINDOW_SECONDS = 45.0
@@ -30,8 +31,10 @@ _PREFIXED_EPISODE_NEXT_RE = re.compile(
 _LINE_INITIAL_NEXT_RE = re.compile(
     r"^[（(【\[「『\s]*"
     r"(?:第\s*[一二三四五六七八九十百零〇两兩\d]+\s*[集話话回]\s+)?"
-    r"(?:下[一]?[集話话回]|次回)"
-    r"(?:\s*$|\s*[，,、：:「『【\[(（《]|\s+[^\s，,。！？!?]{1,16}$)",
+    r"(?:"
+    r"(?:下\s*(?:一\s*)?[集話话回]|次回)(?:\s*$|\s*[，,、：:「『【\[(（《])"
+    r"|(?:下[一]?[集話话回]|次回)\s+[^\s，,。！？!?]{1,16}$"
+    r")",
 )
 # 排除日常对话疑问或泛指词汇（如「下一集漫画什么时候出？」「次回作」）
 _CONVERSATIONAL_FALSE_RE = re.compile(
@@ -42,7 +45,7 @@ _STANDALONE_EPISODE_CARD_RE = re.compile(
     r"^[（(【\[「『\s]*第\s*(?P<num>[一二三四五六七八九十百零〇两兩\d]+)\s*[集話话回]"
     r"(?:[)）】\]」』》\s]*$"
     r"|(?=[)）】\]」』》\s:：,，、\-—~～「『【\[（(《])"
-    r"[)）】\]」』》\s:：,，、.\-—~～「『【\[（(《》\u4e00-\u9fff\u3040-\u30ffA-Za-z0-9！？!?。]{0,24}[)）】\]」』》\s]*$)"
+    r"[)）】\]」』》\s:：,，、.\-—~～…·「『【\[（(《》\u4e00-\u9fff\u3040-\u30ffA-Za-z0-9！？!?。]{0,24}[)）】\]」』》\s]*$)"
 )
 
 _CN_DIGITS = {
@@ -136,9 +139,12 @@ def _matches_next_episode_card(line: str, *, target_next_episode: int) -> bool:
     m = _STANDALONE_EPISODE_CARD_RE.match(norm)
     if m is None:
         return False
-    # 拒绝包含问号的长对话句（如「从第一话开始就...吗？」）
-    if ("吗" in norm or "嗎" in norm or "呢" in norm) and (
-        "?" in norm or "？" in norm
+    # 拒绝无括号包裹的日常疑问对话句（如「第一话算什么吗？」）；括号包裹的标题卡如「(第三話 一定得停損嗎…？)」保留
+    is_bracket_wrapped = norm[0] in "（(【[「『" and norm[-1] in "）)】]」』"
+    if (
+        not is_bracket_wrapped
+        and ("吗" in norm or "嗎" in norm or "呢" in norm)
+        and ("?" in norm or "？" in norm)
     ):
         return False
     parsed = parse_episode_numeral(m.group("num"))
@@ -170,6 +176,7 @@ def detect_preview_range(
     has_regular_ed = (
         ed_range is not None
         and ed_range[0] >= duration * 0.5
+        and ed_range[1] - ed_range[0] >= MIN_REGULAR_ED_SECONDS
         and ed_range[1] < duration - 2.0
     )
     ed_floor = (
@@ -190,9 +197,10 @@ def detect_preview_range(
     for cue in tail_cues:
         stripped = clean.strip_markup(cue.text)
         lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+        candidates = [*lines, " ".join(lines)] if len(lines) == 2 else lines
         if any(
             _is_explicit_preview_line(ln, cue_start=cue.start, duration=duration)
-            for ln in lines
+            for ln in candidates
         ):
             return round_preview_range((cue.start, duration), duration=duration)
 

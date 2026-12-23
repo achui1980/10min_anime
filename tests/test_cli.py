@@ -1193,6 +1193,7 @@ def test_inspect_displays_preview_range_when_present(work):
     assert "下集预告" in text
     assert "1400.2" in text
     assert "1425.0" in text
+    assert "（自动推断）" in text
 
 
 # --- tenmin import ------------------------------------------------------------
