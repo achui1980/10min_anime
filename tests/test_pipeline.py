@@ -5185,14 +5185,22 @@ def test_register_episode_supports_independent_preview_range(tmp_path: Path):
     v2.write_bytes(b"v2")
 
     cfg = load_project(yaml_path)
-    # 非法倒转 preview_range 在任何写入前抛错
-    with pytest.raises(ValueError):
-        register_episode(cfg, episode=1, srt=None, video=v1, preview_range=(1425.0, 1400.0))
+    before_yaml = yaml_path.read_bytes()
+    srt_file = tmp_path / "source.srt"
+    srt_file.write_text("1\n00:00:01,000 --> 00:00:02,000\nhi\n", encoding="utf-8")
 
-    # 新集允许单独传 preview_range，不受 op/ed 成对校验影响；落盘时有限端点统一规范到 0.1 秒精度
+    # 非法倒转或规范到 0.1 秒后退化折叠的 preview_range 必须在任何写入/拷贝前抛错
+    with pytest.raises(ValueError):
+        register_episode(cfg, episode=1, srt=srt_file, video=v1, preview_range=(1425.0, 1400.0))
+    with pytest.raises(ValueError):
+        register_episode(cfg, episode=1, srt=srt_file, video=v1, preview_range=(1400.21, 1400.24))
+    assert yaml_path.read_bytes() == before_yaml
+    assert not (tmp_path / "srt").exists()
+
+    # 新集允许单独传 preview_range，不受 op/ed 成对校验影响；内存模型与磁盘 YAML 统一规范到 0.1 秒精度
     cfg = register_episode(cfg, episode=1, srt=None, video=v1, preview_range=(1400.24, 1425.04))
     ep1 = next(e for e in cfg.episodes if e.number == 1)
-    assert ep1.preview_range == (1400.24, 1425.04)
+    assert ep1.preview_range == (1400.2, 1425.0)
 
     # 已有预填 op_range/ed_range 的集仍允许补写未填的 preview_range，且不覆盖再次登记时已有的 preview_range
     cfg = register_episode(cfg, episode=2, srt=None, video=v2, preview_range=(1405.5, 1430.0))

@@ -26,6 +26,8 @@ from tenmin.ingest.normalize import (
     resolve_manual_preview_range,
 )
 from tenmin.ingest.ocr_batch import VIDEO_SUFFIXES
+from tenmin.ingest.preview import detect_preview_range, round_preview_range
+from tenmin.ingest.srt_parser import RawCue, load_srt
 from tenmin.pipeline import _source_duration, register_episode
 from tenmin.render.ffmpeg import FFmpegBinaryError, FFmpegError
 from tenmin.script.llm import LLMProvider
@@ -42,6 +44,8 @@ SOURCE_LABELS = {
     "chapter": "章节标记",
     "audio": "跨集音频",
     "subtitle": "字幕推断",
+    "manual": "逐集手填",
+    "default": "项目默认",
 }
 OP_SEARCH_SECONDS = 300
 ED_SEARCH_SECONDS = 180
@@ -569,11 +573,60 @@ class RangePreview:
     op_length_estimated: bool = False
     ed_length_estimated: bool = False
     preview_range: tuple[float, float] | None = None
-    preview_source: Literal["chapter", "subtitle"] | None = None
+    preview_source: str | None = None
     preview_write: tuple[float, float] | None = None
 
 
 _UNSET = object()
+
+
+def _resolve_preview(
+    cfg: ProjectConfig,
+    *,
+    number: int,
+    resolved_duration: float | None,
+    manual_preview: tuple[float, float | None] | None,
+    preview_auto: AutoSide | tuple[float, float] | None,
+    raw_cues: list[RawCue] | None,
+    ed_range: tuple[float, float] | None,
+) -> tuple[tuple[float, float] | None, str | None, tuple[float, float] | None]:
+    if manual_preview is not None:
+        pv = (
+            resolve_manual_preview_range(manual_preview, None, duration=resolved_duration)
+            if resolved_duration is not None
+            else (
+                (float(manual_preview[0]), float(manual_preview[1]))
+                if manual_preview[1] is not None and manual_preview[1] > manual_preview[0]
+                else None
+            )
+        )
+        return (pv, "manual" if pv is not None else None, None)
+    if cfg.credits.default_preview_range is not None:
+        pv = (
+            resolve_manual_preview_range(
+                None, cfg.credits.default_preview_range, duration=resolved_duration
+            )
+            if resolved_duration is not None
+            else None
+        )
+        return (pv, "default" if pv is not None else None, None)
+    if not cfg.credits.auto_detect or resolved_duration is None:
+        return (None, None, None)
+    auto_raw = preview_auto.range if isinstance(preview_auto, AutoSide) else preview_auto
+    auto_src = preview_auto.source if isinstance(preview_auto, AutoSide) else "chapter"
+    if auto_raw is not None:
+        pv = round_preview_range(auto_raw, duration=resolved_duration)
+        if pv is not None:
+            return (pv, auto_src, pv)
+    if raw_cues is not None:
+        detected = detect_preview_range(
+            raw_cues, duration=resolved_duration, episode=number, ed_range=ed_range
+        )
+        if detected is not None:
+            pv = round_preview_range(detected, duration=resolved_duration)
+            if pv is not None:
+                return (pv, "subtitle", pv)
+    return (None, None, None)
 
 
 def infer_ranges(
@@ -587,7 +640,7 @@ def infer_ranges(
     ed_av: AvSide | None = None,
     op_auto: AutoSide | None = None,
     ed_auto: AutoSide | None = None,
-    preview_auto: tuple[float, float] | None = None,
+    preview_auto: AutoSide | tuple[float, float] | None = None,
     duration: float | None | object = _UNSET,
 ) -> RangePreview:
     """用 ingest 同一套 build_track 推断这一集的 OP/ED 与下集预告，并决定写不写。
@@ -605,9 +658,9 @@ def infer_ranges(
     都识别成功且取整后有效才成对写入，仅在另一侧经完整章节编目或全项目双曲模板确认缺席
     时才受控单侧写入。
 
-    下集预告（preview_range）独立遵循三级优先级：逐集手填 > default_preview_range >
-    auto_detect（容器章节优先，其次原始字幕双锚点）；仅当自动检测命中且片长已知时写入
-    preview_write，不受 OP/ED 是否手填或项目默认影响。
+    下集预告（preview_range）在最终 ed_range 定案后按三级优先级解析：
+    逐集手填 > default_preview_range > auto_detect（容器章节优先，其次原始字幕双锚点）；
+    仅当自动检测命中且片长已知时写入 preview_write。
     """
     resolved_duration: float | None = (
         _source_duration(cfg, EpisodeConfig(number=number, video=Path(video).resolve()))
@@ -617,14 +670,10 @@ def infer_ranges(
     manual_op = existing.op_range if existing is not None else None
     manual_ed = existing.ed_range if existing is not None else None
     manual_preview = existing.preview_range if existing is not None else None
-    effective_preview_arg: tuple[float, float | None] | None = manual_preview
-    if (
-        effective_preview_arg is None
-        and cfg.credits.default_preview_range is None
-        and cfg.credits.auto_detect
-        and preview_auto is not None
-    ):
-        effective_preview_arg = preview_auto
+    raw_cues = load_srt(srt) if srt is not None else None
+    oped_credits = cfg.credits.model_copy(
+        update={"auto_detect": False, "default_preview_range": None}
+    )
 
     track = build_track(
         srt,
@@ -637,31 +686,9 @@ def infer_ranges(
         ed_range=manual_ed,
         duration=resolved_duration,
         ingest=cfg.ingest,
-        credits=cfg.credits,
-        preview_range=effective_preview_arg,
+        credits=oped_credits,
+        preview_range=None,
     )
-
-    pv_range: tuple[float, float] | None = None
-    pv_source: Literal["chapter", "subtitle"] | None = None
-    pv_write: tuple[float, float] | None = None
-    if manual_preview is not None or cfg.credits.default_preview_range is not None:
-        pv_range = (
-            track.preview_range
-            if resolved_duration is not None
-            else resolve_manual_preview_range(
-                 manual_preview, cfg.credits.default_preview_range, duration=None
-            )
-        )
-    elif cfg.credits.auto_detect:
-        if preview_auto is not None:
-            pv_range = track.preview_range if resolved_duration is not None else preview_auto
-            if pv_range is not None:
-                pv_source = "chapter"
-                pv_write = pv_range if resolved_duration is not None else None
-        elif track.preview_range is not None:
-            pv_range = track.preview_range
-            pv_source = "subtitle"
-            pv_write = pv_range if resolved_duration is not None else None
 
     op_range, ed_range = track.op_range, track.ed_range
     op_source = ed_source = None
@@ -670,6 +697,15 @@ def infer_ranges(
     ed_length_estimated = False
 
     def preview(write=None, note=None) -> RangePreview:
+        pv_range, pv_source, pv_write = _resolve_preview(
+            cfg,
+            number=number,
+            resolved_duration=resolved_duration,
+            manual_preview=manual_preview,
+            preview_auto=preview_auto,
+            raw_cues=raw_cues,
+            ed_range=ed_range,
+        )
         return RangePreview(
             duration=resolved_duration,
             op_range=op_range,
@@ -911,7 +947,7 @@ def _auto_detect_sides(
     dict[int, tuple[AutoSide | None, AutoSide | None]],
     list[audio_themes.EpisodeFingerprint],
     dict[int, float | None],
-    dict[int, tuple[float, float] | None],
+    dict[int, AutoSide],
 ]:
     """对候选集执行免截图 OP/ED 自动检测与容器章节下集预告探测（零磁盘写入）。"""
     if not cfg.credits.auto_detect or not candidates:
@@ -971,14 +1007,14 @@ def _auto_detect_sides(
         except (FFmpegError, OSError, ValueError):
             continue
 
-    chapter_previews: dict[int, tuple[float, float] | None] = {}
+    chapter_previews: dict[int, AutoSide] = {}
     if need_preview_auto:
         for number, _, existing in candidates:
             if existing is not None and existing.preview_range is not None:
                 continue
             chap = chapters_by_ep.get(number)
             if chap is not None and chap.preview_range is not None:
-                chapter_previews[number] = chap.preview_range
+                chapter_previews[number] = AutoSide(range=chap.preview_range, source="chapter")
 
     if not auto_targets:
         return {}, [], cand_durations, chapter_previews

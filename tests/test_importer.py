@@ -2057,9 +2057,9 @@ async def test_import_detects_preview_range_zero_writes_on_dry_run_and_writes_on
     assert by_ep[2].ranges.preview_write == (1434.5, 1445.0)
     assert by_ep[2].invalidates_outputs is True
 
-    # E03：已有预填 preview_range: [1430.0, null]，解析展示为 (1430.0, 1445.0)，preview_write 为 None
+    # E03：已有预填 preview_range: [1430.0, null]，解析展示为 (1430.0, 1445.0)，source="manual"，preview_write 为 None
     assert by_ep[3].ranges.preview_range == (1430.0, 1445.0)
-    assert by_ep[3].ranges.preview_source is None
+    assert by_ep[3].ranges.preview_source == "manual"
     assert by_ep[3].ranges.preview_write is None
 
     # E04：无下集预告，保持全部为 None
@@ -2072,7 +2072,7 @@ async def test_import_detects_preview_range_zero_writes_on_dry_run_and_writes_on
     preview_text = "\n".join(preview_lines)
     assert "下集预告：1436.0–1445.0 秒（字幕推断）" in preview_text
     assert "下集预告：1434.5–1445.0 秒（章节标记）" in preview_text
-    assert "下集预告：1430.0–1445.0 秒" in preview_text
+    assert "下集预告：1430.0–1445.0 秒（逐集手填）" in preview_text
     e04_idx = next(i for i, ln in enumerate(preview_lines) if "E04  视频：" in ln)
     e05_idx = next(i for i, ln in enumerate(preview_lines) if "E05  视频：" in ln)
     assert all("下集预告" not in ln for ln in preview_lines[e04_idx:e05_idx])
@@ -2107,8 +2107,9 @@ async def test_import_detects_preview_range_zero_writes_on_dry_run_and_writes_on
 
     plan_def = await build_import_plan(load_project(def_yaml), single_in, provider_factory=_no_llm)
     assert plan_def.items[0].ranges.preview_range == (1432.0, 1445.0)
-    assert plan_def.items[0].ranges.preview_source is None
+    assert plan_def.items[0].ranges.preview_source == "default"
     assert plan_def.items[0].ranges.preview_write is None
+    assert "下集预告：1432.0–1445.0 秒（项目默认）" in "\n".join(render_preview(plan_def))
     applied_def = apply_import_plan(load_project(def_yaml), plan_def)
     assert applied_def.episodes[0].preview_range is None
 
@@ -2125,11 +2126,55 @@ async def test_import_detects_preview_range_zero_writes_on_dry_run_and_writes_on
     assert plan_oob.items[0].ranges.preview_source is None
     assert plan_oob.items[0].ranges.preview_write is None
 
-    # 片长未知时，绝不生成 preview_write
+    # 片长未知时，不触发自动检测且绝不生成 preview_write
     monkeypatch.setattr("tenmin.importer._source_duration", lambda cfg, ep: None)
     unk_yaml = tmp_path / "proj_unk_pv" / "project.yaml"
     unk_yaml.parent.mkdir()
     unk_yaml.write_text("show: 乱世千金\nslug: niya-unk\nepisodes: []\n", encoding="utf-8")
     plan_unk = await build_import_plan(load_project(unk_yaml), single_in, provider_factory=_no_llm)
     assert plan_unk.items[0].ranges.duration is None
+    assert plan_unk.items[0].ranges.preview_range is None
+    assert plan_unk.items[0].ranges.preview_source is None
     assert plan_unk.items[0].ranges.preview_write is None
+
+
+def test_infer_ranges_uses_resolved_ed_auto_and_ed_av_to_guard_subtitle_preview(tmp_path: Path):
+    cfg = _project(tmp_path)
+    video = _touch(tmp_path / "e01.mkv")
+    srt = tmp_path / "e01.srt"
+    # 1390s 落在 ED [1310, 1400.5] 内（若未用 ed_auto/ed_av 作护栏会被误当成片尾最后 60s 内的锚点）；
+    # 1400.7..1415.2s 是 ED 结束后的有声小剧场 + (第二話) 标题卡，依赖 ed_auto/ed_av 提供合法常规 ED 才能安全回溯簇首。
+    srt.write_text(
+        "1\n00:05:00,000 --> 00:05:05,000\n正片对白\n\n"
+        "2\n00:23:10,000 --> 00:23:13,000\n次回予告\n\n"
+        "3\n00:23:20,700 --> 00:23:24,500\n你知道吗 所谓的FX啊\n\n"
+        "4\n00:23:25,000 --> 00:23:30,000\n只要加上杠杆就能撬动大资金\n\n"
+        "5\n00:23:31,200 --> 00:23:35,200\n(第二話)\n(有槓桿就沒問題)\n",
+        encoding="utf-8",
+    )
+
+    by_auto = infer_ranges(
+        cfg,
+        number=1,
+        srt=srt,
+        video=video,
+        op_auto=importer.AutoSide((10.0, 100.0), "audio"),
+        ed_auto=importer.AutoSide((1310.0, 1400.5), "audio"),
+        duration=1425.0,
+    )
+    assert by_auto.preview_range == (1400.7, 1425.0)
+    assert by_auto.preview_source == "subtitle"
+    assert by_auto.preview_write == (1400.7, 1425.0)
+
+    by_av = infer_ranges(
+        cfg,
+        number=1,
+        srt=srt,
+        video=video,
+        op_av=importer.AvSide((10.0, 100.0), distance=2),
+        ed_av=importer.AvSide((1310.0, 1400.5), distance=1),
+        duration=1425.0,
+    )
+    assert by_av.preview_range == (1400.7, 1425.0)
+    assert by_av.preview_source == "subtitle"
+    assert by_av.preview_write == (1400.7, 1425.0)

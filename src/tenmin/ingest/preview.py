@@ -173,10 +173,13 @@ def detect_preview_range(
     )
     # 仅当 ed_range 位于后半段且未直抵片尾时，将其终点作为预告搜索下界；
     # 若 ed_range 提前在正片中段（如 17 分钟处后接 5 分钟 C 段），tail_floor 已自然排在更后。
+    ed_span_valid = (
+        ed_range is not None and (ed_range[1] - ed_range[0]) >= MIN_REGULAR_ED_SECONDS
+    )
     has_regular_ed = (
         ed_range is not None
+        and ed_span_valid
         and ed_range[0] >= duration * 0.5
-        and ed_range[1] - ed_range[0] >= MIN_REGULAR_ED_SECONDS
         and ed_range[1] < duration - 2.0
     )
     ed_floor = (
@@ -222,19 +225,24 @@ def detect_preview_range(
 
     anchor_cue = tail_cues[anchor_idx]
     cluster_start = anchor_cue.start
-    hard_floor = max(
-        min_start,
-        anchor_cue.start - CLUSTER_MAX_LOOKBACK_SECONDS,
-        (ed_range[1] - 1.0) if (has_regular_ed and ed_range is not None) else 0.0,
-    )
-    cur = anchor_idx
-    while cur > 0:
-        prev_cue = tail_cues[cur - 1]
-        cur_cue = tail_cues[cur]
-        gap = cur_cue.start - prev_cue.end
-        if gap > CLUSTER_MAX_GAP_SECONDS or prev_cue.start < hard_floor:
-            break
-        cluster_start = prev_cue.start
-        cur -= 1
+    if (
+        has_regular_ed
+        and ed_range is not None
+        and ed_range[1] >= anchor_cue.start - CLUSTER_MAX_LOOKBACK_SECONDS
+    ):
+        hard_floor = max(
+            min_start,
+            anchor_cue.start - CLUSTER_MAX_LOOKBACK_SECONDS,
+            ed_range[1] - 1.0,
+        )
+        cur = anchor_idx
+        while cur > 0:
+            prev_cue = tail_cues[cur - 1]
+            cur_cue = tail_cues[cur]
+            gap = cur_cue.start - prev_cue.end
+            if gap > CLUSTER_MAX_GAP_SECONDS or prev_cue.start < hard_floor:
+                break
+            cluster_start = prev_cue.start
+            cur -= 1
 
     return round_preview_range((cluster_start, duration), duration=duration)

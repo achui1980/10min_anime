@@ -627,7 +627,7 @@ def test_build_track_marks_detected_preview_as_credits_and_keeps_c_part_dialogue
         fx_srt,
         episode=2,
         duration=1445.0,
-        ed_range=(1310.0, 1400.0),
+        ed_range=(1318.0, 1408.0),
     )
     assert fx_track.preview_range == (1431.0, 1445.0)
     assert next(ln for ln in fx_track.lines if "正片 C 段" in ln.text).kind == "dialogue"

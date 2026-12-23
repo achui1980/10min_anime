@@ -225,6 +225,35 @@ def test_handles_real_ocr_quirks_ellipsis_question_card_spaced_next_and_split_he
     ) == (1433.7, 1440.1)
 
 
+def test_anchor_b_walkback_requires_regular_ed_within_lookback_distance():
+    # 1. 常规 ED (1310.0, 1400.5) 且距锚点 <= 30s：FX E01 小课堂簇完整回溯至 1400.2s
+    fx_cues = [
+        RawCue(idx=1, start=1400.17, end=1403.67, text="你知道吗 所谓的FX啊"),
+        RawCue(idx=2, start=1404.10, end=1408.50, text="只要加上杠杆就能撬动大资金"),
+        RawCue(idx=3, start=1409.10, end=1413.50, text="但亏损也会同倍放大喔"),
+        RawCue(idx=4, start=1413.93, end=1415.18, text="(第二話)\n(有槓桿就沒問題)"),
+    ]
+    assert detect_preview_range(
+        fx_cues, duration=1425.0, episode=1, ed_range=(1310.0, 1400.5)
+    ) == (1400.2, 1425.0)
+
+    # 2. 紧挨在 (第11話) 前的正片 C 段台词：当 ed_range=None、退化短 ED、提前插入的特殊 ED、或距离超出 30s 时，均不向前吞并 C 段
+    c_part_before_card = [
+        RawCue(idx=1, start=1412.0, end=1416.0, text="这是 ED 后的正片反转第一句"),
+        RawCue(idx=2, start=1416.8, end=1420.1, text="这是紧挨标题卡的正片 C 段末句"),
+        RawCue(idx=3, start=1420.5, end=1424.5, text="(第十一話 夏日海洋之旅)"),
+    ]
+    for non_guarding_ed in (
+        None,
+        (1399.0, 1400.0),  # < 30s 退化短区间
+        (1040.0, 1130.0),  # 提前插入的 ED + 5 分钟长 C 段
+        (1300.0, 1389.0),  # 结束点距 1420.5 超过 30s 回溯上限
+    ):
+        assert detect_preview_range(
+            c_part_before_card, duration=1426.0, episode=10, ed_range=non_guarding_ed
+        ) == (1420.5, 1426.0)
+
+
 def _locate_real_work_dir(repo_root: Path | None = None) -> Path | None:
     """定位本地 work/ 样本目录（支持主仓直跑或 git worktree 共享主仓 work/；不存在返回 None）。"""
     import subprocess

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import json
+import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -982,6 +983,12 @@ def _find_episode(cfg: ProjectConfig, episode_number: int) -> EpisodeConfig:
     )
 
 
+def _round_preview_endpoint(value: Any) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return value
+    return round(float(value), 1)
+
+
 def _write_back_episode(
     yaml_path: Path,
     entry: EpisodeConfig,
@@ -1037,8 +1044,8 @@ def _write_back_episode(
     ):
         pv_seq = CommentedSeq(
             [
-                round(entry.preview_range[0], 1),
-                round(entry.preview_range[1], 1) if entry.preview_range[1] is not None else None,
+                _round_preview_endpoint(entry.preview_range[0]),
+                _round_preview_endpoint(entry.preview_range[1]),
             ]
         )
         pv_seq.fa.set_flow_style()
@@ -1615,6 +1622,11 @@ def register_episode(
     # 在拷贝字幕或改写配置之前检查输入，给出可读的错误并避免部分登记。
     if not allow_single_range and (op_range is None) != (ed_range is None):
         raise ValueError("op_range 与 ed_range 必须成对同时给出：只写一半会关掉另一半的识别窗")
+    if preview_range is not None:
+        preview_range = (
+            _round_preview_endpoint(preview_range[0]),
+            _round_preview_endpoint(preview_range[1]),
+        )
     has_ranges = op_range is not None or ed_range is not None
     has_preview = preview_range is not None
     if has_ranges or has_preview:
