@@ -300,6 +300,29 @@ def test_prompt_injects_the_credit_ranges(cfg, track, report):
     assert "1348.2 - 1416.6" in build_user_prompt(cfg, track, report)
 
 
+def test_build_credits_block_includes_preview_range_when_present(track):
+    from tenmin.script.factual_evidence import build_screen_text_block
+
+    assert "下集预告" not in build_credits_block(track)
+
+    with_preview = track.model_copy(
+        update={
+            "preview_range": (1400.2, 1425.0),
+            "lines": [
+                *track.lines,
+                dline(7, 1390.0, 1395.0, "这是保留的正片结尾台词", kind="dialogue"),
+                dline(8, 1401.0, 1405.0, "下集预告台词已标为片尾禁区", kind="credits"),
+            ],
+        }
+    )
+    credits_text = build_credits_block(with_preview)
+    assert "- 下集预告：1400.2s – 1425.0s（禁止选用）" in credits_text
+    dialogue_text = build_dialogue_block(with_preview)
+    assert "这是保留的正片结尾台词" in dialogue_text
+    assert "下集预告台词" not in dialogue_text
+    assert "下集预告台词" not in build_screen_text_block(with_preview)
+
+
 # --- schema 字段与 prompt 的一致性 ---
 #
 # 这三条锁的是「模板描述的形状」必须等于「LLMScript 真实的形状」。不一致的代价不是

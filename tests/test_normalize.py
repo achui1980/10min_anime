@@ -584,3 +584,108 @@ def test_an_ocr_source_respects_a_disabled_conversion(tmp_path):
 
     track = build_track(srt, episode=1, source="ocr", convert_traditional=False)
     assert "我們說話" in "".join(line.text for line in track.lines)
+
+
+def test_build_track_marks_detected_preview_as_credits_and_keeps_c_part_dialogue(tmp_path):
+    from tenmin.translate.lines import select_translatable
+
+    srt = _write_srt(
+        tmp_path / "e02.srt",
+        [
+            (60.0, 63.0, "© 某制作委员会"),
+            (90.0, 93.0, "© 作画监督 某人"),
+            (105.0, 108.0, "© 某某某"),
+            (300.0, 305.0, "正片中段台词"),
+            (1365.0, 1370.0, "主题歌协力 山田太郎"),
+            (1380.0, 1385.0, "制作 某制作委员会"),
+            (1415.4, 1428.2, "新手冒险家上路要多小心喔"),
+            (1429.5, 1433.0, "你知道吗 下集小剧场开始啦"),
+            (1433.8, 1436.0, "(第三話)\n(全新試煉)"),
+            (1436.04, 1438.2, "下一集，冒险家出道"),
+        ],
+    )
+    track = build_track(srt, episode=2, duration=1445.0)
+    assert track.op_range == (60.0, 108.0)
+    assert track.ed_range == (1365.0, 1385.0)
+    assert track.preview_range == (1436.0, 1445.0)
+
+    c_part = next(ln for ln in track.lines if "新手冒险家" in ln.text)
+    assert c_part.kind == "dialogue"
+    pv_line = next(ln for ln in track.lines if "冒险家出道" in ln.text)
+    assert pv_line.kind == "credits"
+
+    fx_srt = _write_srt(
+        tmp_path / "fx_e02.srt",
+        [
+            (300.0, 305.0, "正片台词"),
+            (1415.4, 1428.2, "这是 ED 后保留的正片 C 段"),
+            (1431.0, 1434.5, "小剧场第一句"),
+            (1435.2, 1438.0, "(第三話)\n(有槓桿就沒問題)"),
+        ],
+    )
+    fx_track = build_track(
+        fx_srt,
+        episode=2,
+        duration=1445.0,
+        ed_range=(1310.0, 1400.0),
+    )
+    assert fx_track.preview_range == (1431.0, 1445.0)
+    assert next(ln for ln in fx_track.lines if "正片 C 段" in ln.text).kind == "dialogue"
+    assert all(
+        ln.kind == "credits"
+        for ln in fx_track.lines
+        if ln.start >= 1431.0
+    )
+    translatable_texts = [line.text for _, line in select_translatable(fx_track)]
+    assert any("正片 C 段" in t for t in translatable_texts)
+    assert not any("小剧场" in t or "有杠杆" in t for t in translatable_texts)
+
+
+def test_build_track_manual_preview_range_overrides_auto_and_supports_open_end(tmp_path):
+    from tenmin.ingest.normalize import preview_range_source, resolve_manual_preview_range
+
+    srt = _write_srt(
+        tmp_path / "e01.srt",
+        [
+            (300.0, 305.0, "正片台词"),
+            (1412.0, 1418.0, "被手动归入预告的台词"),
+            (1436.04, 1438.2, "下一集，冒险家出道"),
+        ],
+    )
+    track_manual = build_track(
+        srt,
+        episode=1,
+        duration=1445.0,
+        preview_range=(1410.0, None),
+        credits=CreditsConfig(default_preview_range=(1425.0, None)),
+    )
+    assert track_manual.preview_range == (1410.0, 1445.0)
+    assert next(ln for ln in track_manual.lines if "被手动归入" in ln.text).kind == "credits"
+
+    track_default = build_track(
+        srt,
+        episode=1,
+        duration=1445.0,
+        credits=CreditsConfig(default_preview_range=(1420.0, None)),
+    )
+    assert track_default.preview_range == (1420.0, 1445.0)
+    assert next(ln for ln in track_default.lines if "被手动归入" in ln.text).kind == "dialogue"
+    assert next(ln for ln in track_default.lines if "冒险家出道" in ln.text).kind == "credits"
+
+    track_disabled = build_track(
+        srt,
+        episode=1,
+        duration=1445.0,
+        credits=CreditsConfig(auto_detect=False),
+    )
+    assert track_disabled.preview_range is None
+    assert next(ln for ln in track_disabled.lines if "冒险家出道" in ln.text).kind == "dialogue"
+
+    assert resolve_manual_preview_range((1410.0, None), (1420.0, None), duration=1445.0) == (
+        1410.0,
+        1445.0,
+    )
+    assert preview_range_source((1410.0, None), (1420.0, None), 1445.0) == "episode"
+    assert preview_range_source(None, (1420.0, None), 1445.0) == "project"
+    assert preview_range_source(None, None, 1445.0) == "inferred"
+    assert preview_range_source(None, (1420.0, None), 100.0) == "inferred"

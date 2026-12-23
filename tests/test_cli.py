@@ -1158,6 +1158,43 @@ def test_inspect_labels_a_native_subtitle_source(work, golden_srt_path):
     assert "来源：srt（原生字幕），硬字幕：未声明" in out(result)
 
 
+def test_inspect_displays_preview_range_when_present(work):
+    from tenmin.models import DialogueLine, DialogueTrack, SignalReport
+
+    root = work / "fx"
+    (root / "01_dialogue").mkdir(parents=True)
+    (root / "02_signals").mkdir(parents=True)
+    (root / "e01.mp4").write_bytes(b"video")
+    (root / "project.yaml").write_text(
+        "show: FX战士\nslug: fx\nepisodes:\n  - number: 1\n    video: e01.mp4\n",
+        encoding="utf-8",
+    )
+    track = DialogueTrack(
+        episode=1,
+        source="srt",
+        duration=1425.0,
+        op_range=(10.0, 100.0),
+        ed_range=(1310.0, 1400.0),
+        preview_range=(1400.2, 1425.0),
+        lines=[DialogueLine(idx=1, start=105.0, end=108.0, text="正片对白", raw="正片对白")],
+    )
+    (root / "01_dialogue" / "E01.dialogue.json").write_text(
+        track.model_dump_json(indent=2), encoding="utf-8"
+    )
+    report = SignalReport(episode=1, median_char_rate=4.5)
+    (root / "02_signals" / "E01.signals.json").write_text(
+        report.model_dump_json(indent=2), encoding="utf-8"
+    )
+    result = runner.invoke(
+        app, ["inspect", "fx", "--work-dir", str(work), "--episode", "1"]
+    )
+    assert result.exit_code == 0, out(result)
+    text = out(result)
+    assert "下集预告" in text
+    assert "1400.2" in text
+    assert "1425.0" in text
+
+
 # --- tenmin import ------------------------------------------------------------
 
 

@@ -129,7 +129,9 @@ def _bucket_runs(track: DialogueTrack, window: float) -> list[list[int]]:
        一条假 density_shift，再在 aggregate 里给相邻真高光加强度、污染排序。
     """
     bucket_count = int(track.duration // window)
-    blocks = [b for b in (track.op_range, track.ed_range) if b is not None]
+    blocks = [
+        b for b in (track.op_range, track.ed_range, track.preview_range) if b is not None
+    ]
     runs: list[list[int]] = []
     for index in range(bucket_count):
         start = index * window

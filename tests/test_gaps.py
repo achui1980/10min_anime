@@ -263,3 +263,22 @@ def test_silent_gaps_are_returned_in_start_order():
     gaps = find_silent_gaps(t)
     assert len(gaps) >= 3
     assert [g.start for g in gaps] == sorted(g.start for g in gaps)
+
+
+def test_subtracts_preview_range_and_keeps_c_part_gap():
+    t = DialogueTrack(
+        episode=1,
+        duration=1425.0,
+        ed_range=(1310.0, 1380.0),
+        preview_range=(1400.0, 1425.0),
+        lines=[
+            dline(1, 1300.0, 1305.0),
+            dline(2, 1382.0, 1385.0),
+            dline(3, 1397.0, 1399.5),
+        ],
+    )
+    gaps = find_silent_gaps(t)
+    assert [(round(g.start, 1), round(g.end, 1)) for g in gaps] == [
+        (1305.0, 1310.0),
+        (1385.0, 1397.0),
+    ]

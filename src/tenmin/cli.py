@@ -31,7 +31,7 @@ from tenmin.content_check.models import CheckOutcome, ContentCheckError
 from tenmin.content_check.service import check_video
 from tenmin.ingest import ocr_audit, ocr_batch
 from tenmin.ingest.asr import ASRError
-from tenmin.ingest.normalize import credit_range_source
+from tenmin.ingest.normalize import credit_range_source, preview_range_source
 from tenmin.ingest.ocr import OCRError, OCRUnavailableError
 from tenmin.mask import MaskError, load_mask, normalize, save_mask
 from tenmin.mask_apply import apply_mask, load_spec
@@ -497,6 +497,13 @@ def inspect(
     ):
         source = credit_range_source(filled or None, default, track.duration)
         typer.echo(f"  {label}：{value}（{_RANGE_SOURCE_LABEL[source]}）")
+    pv_source = preview_range_source(
+        ep_cfg.preview_range if ep_cfg is not None else None,
+        cfg.credits.default_preview_range,
+        track.duration,
+    )
+    if track.preview_range is not None or pv_source != "inferred":
+        typer.echo(f"  下集预告：{track.preview_range}（{_RANGE_SOURCE_LABEL[pv_source]}）")
     if track.skipped_blocks or track.clamped_cues:
         typer.secho(
             f"  解析期坏数据：跳过 {track.skipped_blocks} 个无时间戳块、"

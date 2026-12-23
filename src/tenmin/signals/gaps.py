@@ -50,7 +50,9 @@ def _piece_anchors(gap: SilentGap, piece_start: float, piece_end: float) -> list
 def find_silent_gaps(
     track: DialogueTrack, *, cfg: SignalsConfig = DEFAULT_SIGNALS
 ) -> list[Signal]:
-    blocks = [b for b in (track.op_range, track.ed_range) if b is not None]
+    blocks = [
+        b for b in (track.op_range, track.ed_range, track.preview_range) if b is not None
+    ]
 
     signals: list[Signal] = []
     # 时长筛选必须发生在扣掉 OP/ED 之后：先筛会把「被 OP 切开后仍够长的碎片」误杀。

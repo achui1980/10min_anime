@@ -164,6 +164,9 @@ def build_credits_block(track: DialogueTrack) -> str:
             lines.append(f"- {label}：未识别（本集没能定出区间，按常规位置自行回避）")
         else:
             lines.append(f"- {label}：{span[0]:.1f} - {span[1]:.1f} 秒")
+    if track.preview_range is not None:
+        s, e = track.preview_range
+        lines.append(f"- 下集预告：{s:.1f}s – {e:.1f}s（禁止选用）")
     return "\n".join(lines)
 
 

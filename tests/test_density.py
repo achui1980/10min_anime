@@ -373,3 +373,21 @@ def test_golden_density_shifts_exist_and_are_strength_two(golden_track):
     assert signals
     assert all(s.strength == 2 for s in signals)
     assert all(0.0 <= s.start < s.end <= golden_track.duration for s in signals)
+
+
+def test_find_density_shifts_masks_preview_range():
+    lines = [
+        dline(1, 1.0, 3.0, "啊" * 40),
+        dline(2, 31.0, 33.0, "啊" * 40),
+        dline(3, 61.0, 63.0, "啊" * 40),
+        dline(4, 91.0, 93.0, "啊" * 40),
+        # 120-150 属于下集预告高密度小剧场，应整桶屏蔽且不产生突变信号
+        dline(5, 121.0, 128.0, "啊" * 240),
+    ]
+    t = DialogueTrack(
+        episode=1,
+        duration=150.0,
+        preview_range=(120.0, 150.0),
+        lines=lines,
+    )
+    assert find_density_shifts(t) == []

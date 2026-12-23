@@ -1515,3 +1515,19 @@ def test_a_one_character_line_does_not_match_every_quote():
     result = run(s, track=track)
     assert result.script.beats[0].audio.holds == []
     assert any("定位" in w for w in result.warnings)
+
+
+def test_validate_script_drops_clip_overlapping_preview_range():
+    track = DialogueTrack(
+        episode=2,
+        duration=1425.0,
+        op_range=(10.0, 100.0),
+        ed_range=(1290.0, 1380.0),
+        preview_range=(1400.0, 1425.0),
+        lines=[dline(1, 1385.0, 1395.0, "正片结尾反转台词")],
+    )
+    s = make_script([[clip(1385.0, 1395.0), clip(1402.0, 1412.0)]])
+    result = run(s, track=track)
+    kept = result.script.beats[0].clips
+    assert [(c.start, c.end) for c in kept] == [(1385.0, 1395.0)]
+    assert any("下集预告" in w for w in result.warnings)

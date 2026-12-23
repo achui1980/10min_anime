@@ -5170,3 +5170,170 @@ def test_auto_match_credits_skips_source_duration_for_cached_non_target_episodes
     ep3 = next(e for e in updated.episodes if e.number == 3)
     assert ep3.op_range is not None and abs(ep3.op_range[0] - 15.0) <= 2.0
     assert ep3.ed_range is not None and abs(ep3.ed_range[0] - 1305.0) <= 2.0
+
+
+def test_register_episode_supports_independent_preview_range(tmp_path: Path):
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 测试番\nslug: test\nepisodes:\n"
+        "  - number: 2\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n",
+        encoding="utf-8",
+    )
+    v1 = tmp_path / "E01.mp4"
+    v2 = tmp_path / "E02.mp4"
+    v1.write_bytes(b"v1")
+    v2.write_bytes(b"v2")
+
+    cfg = load_project(yaml_path)
+    # 非法倒转 preview_range 在任何写入前抛错
+    with pytest.raises(ValueError):
+        register_episode(cfg, episode=1, srt=None, video=v1, preview_range=(1425.0, 1400.0))
+
+    # 新集允许单独传 preview_range，不受 op/ed 成对校验影响
+    cfg = register_episode(cfg, episode=1, srt=None, video=v1, preview_range=(1400.2, 1425.0))
+    ep1 = next(e for e in cfg.episodes if e.number == 1)
+    assert ep1.preview_range == (1400.2, 1425.0)
+
+    # 已有预填 op_range/ed_range 的集仍允许补写未填的 preview_range，且不覆盖再次登记时已有的 preview_range
+    cfg = register_episode(cfg, episode=2, srt=None, video=v2, preview_range=(1405.5, 1430.0))
+    cfg = register_episode(cfg, episode=1, srt=None, video=v1, preview_range=(1410.0, 1425.0))
+    reloaded = load_project(yaml_path)
+    assert [(e.number, e.op_range, e.ed_range, e.preview_range) for e in reloaded.episodes] == [
+        (2, (10.0, 100.0), (1310.0, 1400.0), (1405.5, 1430.0)),
+        (1, None, None, (1400.2, 1425.0)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_ingest_fallback_writes_preview_range_and_stays_fresh_on_second_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tenmin.ingest import audio_themes
+
+    video = tmp_path / "E01.mkv"
+    video.write_bytes(b"raw-mkv-with-softsub")
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: FX战士久留美\nslug: fx\nepisodes:\n"
+        f"  - number: 1\n    video: {video.name}\n"
+        "    op_range: [10, 100]\n    ed_range: [1300, 1388]\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1425.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "collect_fingerprints",
+        lambda root, sources, **kwargs: ({}, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda v, dur, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+
+    embedded_srt = tmp_path / "srt" / "E01.embedded.srt"
+
+    def fake_resolve(srt, vid, **kwargs):
+        embedded_srt.parent.mkdir(parents=True, exist_ok=True)
+        embedded_srt.write_text(
+            "1\n00:21:20,000 --> 00:21:25,000\n正片结尾收束台词\n\n"
+            "2\n00:23:10,000 --> 00:23:15,000\n这段是 ED 后的正片反转 C 段\n\n"
+            "3\n00:23:20,170 --> 00:23:24,000\n你知道吗 所谓的FX啊\n\n"
+            "4\n00:23:25,000 --> 00:23:30,000\n只要加上杠杆就能撬动大资金\n\n"
+            "5\n00:23:31,200 --> 00:23:35,180\n(第二話)\n(有槓桿就沒問題)\n",
+            encoding="utf-8",
+        )
+        return SubtitleSource(embedded_srt, "srt")
+
+    monkeypatch.setattr("tenmin.pipeline.resolve_subtitle_source", fake_resolve)
+
+    # 第一次跑 ingest：前置阶段尚无磁盘 SRT，在 run_ingest 内抽软字幕后检出预告并补写回 project.yaml，同时刷新切片
+    reporter1 = FakeReporter()
+    await run_pipeline(load_project(yaml_path), FakeProvider([]), only=["ingest"], reporter=reporter1)
+    assert ("stage_start", "ingest") in reporter1.calls
+    out1 = capsys.readouterr().out
+    assert "E01：下集预告 1400.2–1425 秒（字幕锚点），已写入 project.yaml" in out1
+
+    reloaded = load_project(yaml_path)
+    assert reloaded.episodes[0].preview_range == (1400.2, 1425.0)
+
+    dialogue_path = Paths(tmp_path).dialogue(1)
+    track = DialogueTrack.model_validate_json(dialogue_path.read_text(encoding="utf-8"))
+    assert track.preview_range == (1400.2, 1425.0)
+    assert next(ln for ln in track.lines if "正片反转 C 段" in ln.text).kind == "dialogue"
+    assert all(ln.kind == "credits" for ln in track.lines if ln.start >= 1400.0)
+
+    # 紧接着第二次运行：.config/E01.ingest.json 已在 touch_stamp 前刷新，ingest 必须直接判定新鲜跳过！
+    reporter2 = FakeReporter()
+    await run_pipeline(load_project(yaml_path), FakeProvider([]), only=["ingest"], reporter=reporter2)
+    assert ("stage_skip", "ingest") in reporter2.calls
+    assert ("stage_start", "ingest") not in reporter2.calls
+
+
+@pytest.mark.asyncio
+async def test_run_ingest_corrected_writes_stage_b_preview_and_stays_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tenmin.ingest import audio_themes
+    from tenmin.ingest.ocr_correction import _Fixes
+
+    video = tmp_path / "E01.mp4"
+    video.write_bytes(b"hardsub-video")
+    yaml_path = tmp_path / "project.yaml"
+    yaml_path.write_text(
+        "show: 校对番\nslug: corr\nocr:\n  enabled: true\n  ai_correct: true\nepisodes:\n"
+        f"  - number: 1\n    video: {video.name}\n"
+        "    op_range: [10, 100]\n    ed_range: [1300, 1388]\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1425.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "collect_fingerprints",
+        lambda root, sources, **kwargs: ({}, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda v, dur, *, ffprobe_path: audio_themes.ChapterResult(None, None, False),
+    )
+
+    ocr_srt = tmp_path / "srt" / "E01.ocr.srt"
+
+    def fake_ocr_resolve(srt, vid, **kwargs):
+        ocr_srt.parent.mkdir(parents=True, exist_ok=True)
+        ocr_srt.write_text(
+            "1\n00:23:10,000 --> 00:23:15,000\n保留正片台词\n\n"
+            "2\n00:23:40,400 --> 00:23:43,000\n（下集預告）\n",
+            encoding="utf-8",
+        )
+        return SubtitleSource(ocr_srt, "ocr")
+
+    monkeypatch.setattr("tenmin.pipeline.resolve_subtitle_source", fake_ocr_resolve)
+
+    await run_pipeline(
+        load_project(yaml_path),
+        FakeProvider([]),
+        only=["ingest"],
+        correction_provider_factory=lambda: FakeProvider([_Fixes(lines=[])]),
+    )
+    out = capsys.readouterr().out
+    assert "E01：下集预告 1420.4–1425 秒（字幕锚点），已写入 project.yaml" in out
+    reloaded = load_project(yaml_path)
+    assert reloaded.episodes[0].preview_range == (1420.4, 1425.0)
+
+    # 校验 _ingest_already_fresh 为真：再次非 force 运行不再触发 auto_match_credits
+    auto_calls: list[list[int]] = []
+    monkeypatch.setattr(
+        "tenmin.pipeline.auto_match_credits",
+        lambda c, nums: (auto_calls.append(list(nums)) or (c, [])),
+    )
+    await run_pipeline(
+        reloaded,
+        FakeProvider([]),
+        only=["ingest"],
+        correction_provider_factory=lambda: FakeProvider([_Fixes(lines=[])]),
+    )
+    assert auto_calls == []

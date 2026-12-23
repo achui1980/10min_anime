@@ -150,7 +150,11 @@ def _reject_reason(clip: Clip, track: DialogueTrack, cfg: ValidateConfig) -> str
             f"clip {clip.start:.1f}-{clip.end:.1f} 只有 {clip.duration:.2f} 秒，"
             f"短于下限 {cfg.min_clip_seconds} 秒（进渲染就是一帧闪屏），过短丢弃"
         )
-    for name, window in (("片头曲", track.op_range), ("片尾曲", track.ed_range)):
+    for name, window in (
+        ("片头曲", track.op_range),
+        ("片尾曲", track.ed_range),
+        ("下集预告", track.preview_range),
+    ):
         ratio = _credits_overlap_ratio(clip, window)
         if ratio >= CREDITS_OVERLAP_MAX_RATIO:
             return (

@@ -8,7 +8,7 @@ import io
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
@@ -21,9 +21,9 @@ from tenmin.content_check.models import CheckOutcome, ContentCheckError
 from tenmin.content_check.service import check_video
 from tenmin.docgen.narration import render_narration
 from tenmin.docgen.table import render_table
-from tenmin.ingest.normalize import build_track, credit_range_source
+from tenmin.ingest.normalize import build_track, credit_range_source, preview_range_source
 from tenmin.ingest.ocr_correction import prepare_asr, select_corrected
-from tenmin.ingest.resolve import resolve_subtitle_source
+from tenmin.ingest.resolve import _is_usable_cache, resolve_subtitle_source
 from tenmin.mask import DEFAULT_SIGMA, load_mask
 from tenmin.models import (
     DialogueTrack,
@@ -518,6 +518,29 @@ def _script_inputs(paths: Paths, episode: int) -> list[Path]:
     return inputs
 
 
+def _maybe_write_stage_b_preview(
+    cfg: ProjectConfig, episode: EpisodeConfig, track: DialogueTrack
+) -> None:
+    if (
+        episode.preview_range is None
+        and cfg.credits.auto_detect
+        and track.preview_range is not None
+        and preview_range_source(
+            episode.preview_range, cfg.credits.default_preview_range, track.duration
+        )
+        == "inferred"
+        and cfg.config_path is not None
+        and cfg.config_path.is_file()
+    ):
+        pv = track.preview_range
+        if _write_preview_range(cfg.config_path, episode.number, pv):
+            episode.preview_range = pv
+            print(
+                f"E{episode.number:02d}：下集预告 {pv[0]:g}–{pv[1]:g} 秒"
+                "（字幕锚点），已写入 project.yaml"
+            )
+
+
 def run_ingest(cfg: ProjectConfig) -> list[DialogueTrack]:
     paths = Paths(cfg.root)
     tracks = []
@@ -549,7 +572,9 @@ def run_ingest(cfg: ProjectConfig) -> list[DialogueTrack]:
             duration=_source_duration(cfg, episode),
             ingest=cfg.ingest,
             credits=cfg.credits,
+            preview_range=episode.preview_range,
         )
+        _maybe_write_stage_b_preview(cfg, episode, track)
         # 内容不变就不写：保住旧 mtime，下游 signals/script 才不会被连带判过期。
         atomic.write_text_if_changed(
             paths.dialogue(episode.number), track.model_dump_json(indent=2)
@@ -606,7 +631,9 @@ async def run_ingest_corrected(
             glossary=cfg.glossary, convert_traditional=cfg.locale.convert_traditional,
             show_title=cfg.show, op_range=episode.op_range, ed_range=episode.ed_range,
             duration=_source_duration(cfg, episode), ingest=cfg.ingest, credits=cfg.credits,
+            preview_range=episode.preview_range,
         )
+        _maybe_write_stage_b_preview(cfg, episode, track)
         atomic.write_text_if_changed(
             paths.dialogue(episode.number), track.model_dump_json(indent=2)
         )
@@ -959,9 +986,13 @@ def _find_episode(cfg: ProjectConfig, episode_number: int) -> EpisodeConfig:
 
 
 def _write_back_episode(
-    yaml_path: Path, entry: EpisodeConfig, *, write_ranges: bool = False
+    yaml_path: Path,
+    entry: EpisodeConfig,
+    *,
+    write_ranges: bool = False,
+    write_preview: bool = False,
 ) -> None:
-    """只更新这一集的来源字段（write_ranges 时连同 OP/ED 区间），保留其它节点的注释、顺序与格式。
+    """只更新这一集的来源字段（可选连同 OP/ED 或下集预告区间），保留其它节点的注释、顺序与格式。
 
     从原文件猜序列缩进，兼容 init 的顶格列表和手写的缩进列表；
     长路径不折行。整份结果经原子写替换，避免中断损坏已登记的集数。
@@ -1002,6 +1033,14 @@ def _write_back_episode(
             value = CommentedSeq(list(raw_range))
             value.fa.set_flow_style()
             target[key] = value
+    if (
+        write_preview
+        and entry.preview_range is not None
+        and target.get("preview_range") is None
+    ):
+        pv_seq = CommentedSeq(list(entry.preview_range))
+        pv_seq.fa.set_flow_style()
+        target["preview_range"] = pv_seq
     dump_round_trip(yaml_path, round_trip, data)
 
 
@@ -1036,6 +1075,50 @@ def _write_credit_ranges(
     return True
 
 
+def _write_preview_range(
+    yaml_path: Path,
+    number: int,
+    preview_range: tuple[float, float],
+) -> bool:
+    """只在磁盘上该集的 preview_range 仍为空时写入 flow 序列，绝不覆盖人工值。"""
+    round_trip, data = load_round_trip(yaml_path)
+    episodes = data.get("episodes") if isinstance(data, dict) else None
+    target = next(
+        (
+            item
+            for item in episodes or []
+            if isinstance(item, dict) and item.get("number") == number
+        ),
+        None,
+    )
+    if target is None or target.get("preview_range") is not None:
+        return False
+    seq = CommentedSeq([round(preview_range[0], 1), round(preview_range[1], 1)])
+    seq.fa.set_flow_style()
+    target["preview_range"] = seq
+    dump_round_trip(yaml_path, round_trip, data)
+    return True
+
+
+def _existing_srt_for_preview(
+    cfg: ProjectConfig, ep: EpisodeConfig, paths: Paths
+) -> tuple[Path, Literal["srt", "ocr", "asr"]] | None:
+    """仅查找当前已就绪的字幕文件（手传 SRT 或未过期的 OCR/ASR 缓存），绝不在 ingest 前抽软字幕。"""
+    if ep.srt is not None:
+        srt_path = cfg.srt_path(ep)
+        return (srt_path, "srt") if srt_path is not None and srt_path.is_file() else None
+    if ep.video is None:
+        return None
+    vpath = cfg.video_path(ep)
+    if not vpath.is_file():
+        return None
+    if cfg.hardsub_enabled(ep):
+        ocr_path = paths.ocr_cache(ep.number)
+        return (ocr_path, "ocr") if _is_usable_cache(ocr_path, vpath) else None
+    asr_path = paths.asr_cache(ep.number)
+    return (asr_path, "asr") if _is_usable_cache(asr_path, vpath) else None
+
+
 def _short_error(error: BaseException) -> str:
     return (str(error) or type(error).__name__).splitlines()[0]
 
@@ -1063,21 +1146,20 @@ def auto_fetch_glossary(cfg: ProjectConfig) -> tuple[ProjectConfig, list[str]]:
     return load_project(cfg.config_path), []
 
 
-def auto_match_credits(
-    cfg: ProjectConfig, numbers: Sequence[int]
-) -> tuple[ProjectConfig, list[str]]:
-    """在写配置切片前为无手填区间的目标集自动定位并写回 OP/ED 区间。
-
-    优先级：逐集手填 > 项目级 default_*_range > 手工参考截图 > 免截图自动检测（auto_detect）。
-    配了手工截图的侧若匹配失败，保留失败警告，不回落到免截图检测。
-    `meta/audio-themes/` 可跨全项目集读取指纹参与求解，但只写回本次运行的目标集 `numbers`。
-    """
+def _auto_match_op_ed(
+    cfg: ProjectConfig,
+    numbers: Sequence[int],
+    *,
+    durations: dict[int, float | None],
+    chapters_by_ep: dict[int, Any],
+) -> tuple[ProjectConfig, list[str], bool]:
+    """OP/ED 自动定位与写回；返回 (cfg, warnings, abort_further_probing)。"""
     from tenmin import importer
     from tenmin.ingest import audio_themes
 
     credits = cfg.credits
     if credits.default_op_range is not None or credits.default_ed_range is not None:
-        return cfg, []
+        return cfg, [], False
 
     overrides = {
         side: cfg.root / path
@@ -1086,7 +1168,7 @@ def auto_match_credits(
     }
     need_auto = credits.auto_detect and len(overrides) < 2
     if not overrides and not need_auto:
-        return cfg, []
+        return cfg, [], False
 
     wanted = set(numbers)
     targets = [
@@ -1100,7 +1182,7 @@ def auto_match_credits(
     ]
     video_episodes = [ep for ep in cfg.episodes if ep.has_source and ep.video is not None]
     if not targets and not (need_auto and video_episodes):
-        return cfg, []
+        return cfg, [], False
 
     warnings: list[str] = []
     references: dict[str, int] = {}
@@ -1111,7 +1193,7 @@ def auto_match_credits(
             raise
         except (FFmpegError, FileNotFoundError, OSError, ValueError) as error:
             warnings.append(f"OP/ED 参考截图读取失败，按未手填区间继续：{_short_error(error)}")
-            return cfg, warnings
+            return cfg, warnings, True
 
     av_matched: dict[int, tuple[importer.AvSide | None, importer.AvSide | None]] = {}
     if references and targets:
@@ -1148,11 +1230,10 @@ def auto_match_credits(
                 )
         if wrote:
             cfg = load_project(cfg.config_path)
-        return cfg, warnings
+        return cfg, warnings, False
 
     target_nums = {ep.number for ep in targets}
     video_by_ep: dict[int, Path | None] = {}
-    durations: dict[int, float | None] = {}
     for ep in cfg.episodes:
         if ep.video is None:
             video_by_ep[ep.number] = None
@@ -1173,7 +1254,6 @@ def auto_match_credits(
         else:
             durations[ep.number] = _source_duration(cfg, ep)
 
-    chapters_by_ep: dict[int, audio_themes.ChapterResult] = {}
     for ep in targets:
         vpath = video_by_ep.get(ep.number)
         dur = durations.get(ep.number)
@@ -1186,6 +1266,7 @@ def auto_match_credits(
         except FFmpegBinaryError:
             raise
         except (FFmpegError, OSError, ValueError):
+            chapters_by_ep[ep.number] = audio_themes.ChapterResult(None, None, False)
             continue
 
     sources = [
@@ -1332,6 +1413,118 @@ def auto_match_credits(
 
     if wrote:
         cfg = load_project(cfg.config_path)
+    return cfg, warnings, False
+
+
+def _auto_match_previews(
+    cfg: ProjectConfig,
+    numbers: Sequence[int],
+    *,
+    durations: dict[int, float | None],
+    chapters_by_ep: dict[int, Any],
+) -> ProjectConfig:
+    """独立于 OP/ED，在写配置切片前按三级优先级为未填 preview_range 的目标集预检并写回。"""
+    from tenmin.ingest import audio_themes
+
+    credits = cfg.credits
+    if not credits.auto_detect:
+        return cfg
+    if cfg.config_path is None or not cfg.config_path.is_file():
+        return cfg
+
+    wanted = set(numbers)
+    preview_targets = [
+        ep
+        for ep in cfg.episodes
+        if ep.number in wanted and ep.has_source and ep.preview_range is None
+    ]
+    if not preview_targets:
+        return cfg
+
+    paths = Paths(cfg.root)
+    wrote_pv = False
+    for ep in preview_targets:
+        if ep.number in durations:
+            dur = durations[ep.number]
+        else:
+            dur = _source_duration(cfg, ep)
+            durations[ep.number] = dur
+        if dur is None:
+            continue
+        if preview_range_source(ep.preview_range, credits.default_preview_range, dur) != "inferred":
+            continue
+
+        if ep.number in chapters_by_ep:
+            chap = chapters_by_ep[ep.number]
+        else:
+            vpath = cfg.video_path(ep) if ep.video is not None else None
+            if vpath is not None and vpath.is_file():
+                try:
+                    chap = audio_themes.probe_chapters(
+                        vpath, dur, ffprobe_path=cfg.render.ffprobe_path
+                    )
+                except FFmpegBinaryError:
+                    raise
+                except (FFmpegError, OSError, ValueError):
+                    chap = audio_themes.ChapterResult(None, None, False)
+            else:
+                chap = audio_themes.ChapterResult(None, None, False)
+            chapters_by_ep[ep.number] = chap
+
+        if chap.preview_range is not None:
+            pv = chap.preview_range
+            pv_src = "章节"
+        else:
+            existing_srt = _existing_srt_for_preview(cfg, ep, paths)
+            if existing_srt is None:
+                continue
+            srt_path, srt_kind = existing_srt
+            try:
+                track = build_track(
+                    srt_path,
+                    episode=ep.number,
+                    source=srt_kind,
+                    glossary=cfg.glossary,
+                    convert_traditional=cfg.locale.convert_traditional,
+                    show_title=cfg.show,
+                    op_range=ep.op_range,
+                    ed_range=ep.ed_range or chap.ed_range,
+                    duration=dur,
+                    ingest=cfg.ingest,
+                    credits=cfg.credits,
+                )
+            except (OSError, ValueError):
+                continue
+            if track.preview_range is None:
+                continue
+            pv = track.preview_range
+            pv_src = "字幕锚点"
+
+        if _write_preview_range(cfg.config_path, ep.number, pv):
+            wrote_pv = True
+            print(
+                f"E{ep.number:02d}：下集预告 {pv[0]:g}–{pv[1]:g} 秒（{pv_src}），已写入 project.yaml"
+            )
+
+    if wrote_pv:
+        cfg = load_project(cfg.config_path)
+    return cfg
+
+
+def auto_match_credits(
+    cfg: ProjectConfig, numbers: Sequence[int]
+) -> tuple[ProjectConfig, list[str]]:
+    """在写配置切片前为无手填区间的目标集自动定位并写回 OP/ED 与下集预告区间。"""
+    durations: dict[int, float | None] = {}
+    chapters_by_ep: dict[int, Any] = {}
+    cfg, warnings, aborted = _auto_match_op_ed(
+        cfg, numbers, durations=durations, chapters_by_ep=chapters_by_ep
+    )
+    if aborted:
+        return cfg, warnings
+    cfg = _auto_match_previews(
+        cfg, numbers, durations=durations, chapters_by_ep=chapters_by_ep
+    )
     return cfg, warnings
 
 
@@ -1379,6 +1572,7 @@ def register_episode(
     op_range: tuple[float, float] | None = None,
     ed_range: tuple[float, float] | None = None,
     allow_single_range: bool = False,
+    preview_range: tuple[float, float] | None = None,
 ) -> ProjectConfig:
     """把这一集登记进 project.yaml：SRT 拷进项目目录，视频只记路径不拷。
 
@@ -1422,9 +1616,15 @@ def register_episode(
     if not allow_single_range and (op_range is None) != (ed_range is None):
         raise ValueError("op_range 与 ed_range 必须成对同时给出：只写一半会关掉另一半的识别窗")
     has_ranges = op_range is not None or ed_range is not None
-    if has_ranges:
+    has_preview = preview_range is not None
+    if has_ranges or has_preview:
         # 跟加载 project.yaml 时同一套区间校验（起点 < 终点、不为负），抛 ValueError。
-        EpisodeConfig(number=episode, op_range=op_range, ed_range=ed_range)
+        EpisodeConfig(
+            number=episode,
+            op_range=op_range,
+            ed_range=ed_range,
+            preview_range=preview_range,
+        )
         # 建议区间的手填保护必须看磁盘上的最新条目，不能相信预览时的 cfg。
         cfg.episodes = [EpisodeConfig.model_validate(e) for e in current.get("episodes", [])]
     if srt is not None and not Path(srt).is_file():
@@ -1444,15 +1644,19 @@ def register_episode(
 
     existing = next((e for e in cfg.episodes if e.number == episode), None)
     write_ranges = False
+    write_preview = False
     if existing is not None:
         # 预填条目也走这条：只改 srt/video，已有的 op_range/ed_range 原样留着；
-        # 两个都空时才接受这次给的建议。
+        # 两个都空时才接受这次给的建议。preview_range 独立按其自身是否为空决定写不写。
         existing.srt = relative_srt
         existing.video = video_source
         if has_ranges and existing.op_range is None and existing.ed_range is None:
             existing.op_range = op_range
             existing.ed_range = ed_range
             write_ranges = True
+        if has_preview and existing.preview_range is None:
+            existing.preview_range = preview_range
+            write_preview = True
         entry = existing
     else:
         entry = EpisodeConfig(
@@ -1461,11 +1665,15 @@ def register_episode(
             video=video_source,
             op_range=op_range,
             ed_range=ed_range,
+            preview_range=preview_range,
         )
         write_ranges = has_ranges
+        write_preview = has_preview
         cfg.episodes.append(entry)
 
-    _write_back_episode(cfg.config_path, entry, write_ranges=write_ranges)
+    _write_back_episode(
+        cfg.config_path, entry, write_ranges=write_ranges, write_preview=write_preview
+    )
 
     return cfg
 
@@ -1948,6 +2156,7 @@ async def run_pipeline(
             reporter.stage_start("ingest")
             config_slices.invalidate_stamp(stamp)
             pending = False
+            before_previews = {ep.number: ep.preview_range for ep in active}
             if cfg.ocr.ai_correct:
                 if correction_provider_factory is None:
                     from tenmin.config import Settings
@@ -1962,6 +2171,14 @@ async def run_pipeline(
             else:
                 tracks = run_ingest(cfg)
             warnings.extend(ingest_warnings(tracks))
+            if (
+                any(ep.preview_range != before_previews.get(ep.number) for ep in _active_episodes(cfg))
+                and cfg.config_path is not None
+                and cfg.config_path.is_file()
+            ):
+                cfg = load_project(cfg.config_path)
+                active = _active_episodes(cfg)
+                config_slices.write_slices(cfg, active)
             if not pending:
                 config_slices.touch_stamp(stamp, outputs)
             reporter.stage_done("ingest")

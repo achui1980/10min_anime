@@ -91,3 +91,169 @@ def test_one_side_failure_writes_nothing(tmp_path, monkeypatch):
     assert len(warnings) == 1 and "没找到" in warnings[0]
     assert cfg.episodes[0].op_range is None
     assert yaml_path.read_text(encoding="utf-8") == before
+
+
+def test_auto_match_credits_writes_preview_range_from_chapters_or_existing_srt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tenmin.ingest import audio_themes
+
+    # 1. 容器含 次回予告 章节（即便已有手填 op_range/ed_range 仍独立检测并写回 preview_range）
+    chap_dir = tmp_path / "chap_case"
+    chap_dir.mkdir()
+    (chap_dir / "e1.mkv").write_bytes(b"mkv")
+    chap_yaml = chap_dir / "project.yaml"
+    chap_yaml.write_text(
+        "show: 章节测试\nslug: chap\n# 保留注释\nepisodes:\n"
+        "  - number: 1\n    video: e1.mkv\n    op_range: [10, 100]\n    ed_range: [1310, 1400]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1445.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "collect_fingerprints",
+        lambda root, sources, **kwargs: ({}, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(
+            (10.0, 100.0), (1310.0, 1400.0), True, preview_range=(1436.0, 1445.0)
+        ),
+    )
+    cfg_chap, warns_chap = auto_match_credits(load_project(chap_yaml), [1])
+    assert warns_chap == []
+    assert cfg_chap.episodes[0].preview_range == (1436.0, 1445.0)
+    assert "# 保留注释" in chap_yaml.read_text(encoding="utf-8")
+    out_chap = capsys.readouterr().out
+    assert "E01：下集预告 1436–1445 秒（章节），已写入 project.yaml" in out_chap
+
+    # 2. 无章节预告但存在可读 SRT（即便配了 default_op_range/default_ed_range 仍独立检测写回）
+    srt_dir = tmp_path / "srt_case"
+    (srt_dir / "srt").mkdir(parents=True)
+    (srt_dir / "e1.mp4").write_bytes(b"mp4")
+    (srt_dir / "srt" / "E01.srt").write_text(
+        "1\n00:23:35,400 --> 00:23:48,200\n新手冒险家上路要多小心喔\n\n"
+        "2\n00:23:56,040 --> 00:23:58,200\n下一集，冒险家出道\n",
+        encoding="utf-8",
+    )
+    srt_yaml = srt_dir / "project.yaml"
+    srt_yaml.write_text(
+        "show: 字幕测试\nslug: srttest\ncredits:\n  default_op_range: [0, 90]\n"
+        "  default_ed_range: [1320, 1410]\nepisodes:\n"
+        "  - number: 1\n    srt: srt/E01.srt\n    video: e1.mp4\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(
+            None, None, False, preview_range=None
+        ),
+    )
+    cfg_srt, warns_srt = auto_match_credits(load_project(srt_yaml), [1])
+    assert warns_srt == []
+    assert cfg_srt.episodes[0].preview_range == (1436.0, 1445.0)
+    out_srt = capsys.readouterr().out
+    assert "E01：下集预告 1436–1445 秒（字幕锚点），已写入 project.yaml" in out_srt
+
+    # 3. 声明硬字幕时复用不旧于源片的 .ocr.srt 缓存检测预告；过期旧缓存则跳过
+    ocr_dir = tmp_path / "ocr_case"
+    (ocr_dir / "srt").mkdir(parents=True)
+    vid = ocr_dir / "e1.mp4"
+    vid.write_bytes(b"mp4")
+    ocr_cache = ocr_dir / "srt" / "E01.ocr.srt"
+    ocr_cache.write_text(
+        "1\n00:23:56,040 --> 00:23:58,200\n下一集，冒险家出道\n",
+        encoding="utf-8",
+    )
+    import os
+
+    os.utime(vid, (2000.0, 2000.0))
+    os.utime(ocr_cache, (1000.0, 1000.0))  # 比视频旧，不可用
+    ocr_yaml = ocr_dir / "project.yaml"
+    ocr_yaml.write_text(
+        "show: 硬字幕测试\nslug: ocrtest\nocr:\n  enabled: true\nepisodes:\n"
+        "  - number: 1\n    video: e1.mp4\n    op_range: [0, 90]\n    ed_range: [1310, 1400]\n",
+        encoding="utf-8",
+    )
+    cfg_stale, _ = auto_match_credits(load_project(ocr_yaml), [1])
+    assert cfg_stale.episodes[0].preview_range is None
+
+    os.utime(ocr_cache, (3000.0, 3000.0))  # 新于视频，可用
+    cfg_fresh, _ = auto_match_credits(load_project(ocr_yaml), [1])
+    assert cfg_fresh.episodes[0].preview_range == (1436.0, 1445.0)
+    assert "E01：下集预告 1436–1445 秒（字幕锚点），已写入 project.yaml" in capsys.readouterr().out
+
+    # 4. 非硬字幕生肉复用不旧于源片的 .asr.srt 缓存；default_preview_range 超出本集片长（解析为 inferred）时仍允许自动检测
+    asr_dir = tmp_path / "asr_case"
+    (asr_dir / "srt").mkdir(parents=True)
+    asr_vid = asr_dir / "e1.mp4"
+    asr_vid.write_bytes(b"mp4")
+    asr_cache = asr_dir / "srt" / "E01.asr.srt"
+    asr_cache.write_text(
+        "1\n00:23:56,040 --> 00:23:58,200\n次回予告\n",
+        encoding="utf-8",
+    )
+    os.utime(asr_vid, (1000.0, 1000.0))
+    os.utime(asr_cache, (2000.0, 2000.0))
+    asr_yaml = asr_dir / "project.yaml"
+    asr_yaml.write_text(
+        "show: 转写测试\nslug: asrtest\ncredits:\n  default_preview_range: [1500.0, null]\n"
+        "episodes:\n  - number: 1\n    video: e1.mp4\n"
+        "    op_range: [0, 90]\n    ed_range: [1310, 1400]\n",
+        encoding="utf-8",
+    )
+    cfg_asr, _ = auto_match_credits(load_project(asr_yaml), [1])
+    assert cfg_asr.episodes[0].preview_range == (1436.0, 1445.0)
+    assert "E01：下集预告 1436–1445 秒（字幕锚点），已写入 project.yaml" in capsys.readouterr().out
+
+
+def test_auto_match_credits_never_overwrites_manual_or_default_preview_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tenmin.ingest import audio_themes
+
+    monkeypatch.setattr("tenmin.pipeline.probe_duration", lambda path, **_: 1445.0)
+    monkeypatch.setattr(
+        audio_themes,
+        "collect_fingerprints",
+        lambda root, sources, **kwargs: ({}, False),
+    )
+    monkeypatch.setattr(
+        audio_themes,
+        "probe_chapters",
+        lambda video, duration, *, ffprobe_path: audio_themes.ChapterResult(
+            None, None, False, preview_range=(1430.0, 1445.0)
+        ),
+    )
+
+    manual_dir = tmp_path / "manual"
+    manual_dir.mkdir()
+    (manual_dir / "e1.mkv").write_bytes(b"mkv")
+    manual_yaml = manual_dir / "project.yaml"
+    manual_yaml.write_text(
+        "show: 手填测试\nslug: m\nepisodes:\n"
+        "  - number: 1\n    video: e1.mkv\n    op_range: [0, 90]\n"
+        "    ed_range: [1310, 1400]\n    preview_range: [1410.0, null]\n",
+        encoding="utf-8",
+    )
+    before_manual = manual_yaml.read_text(encoding="utf-8")
+    cfg_m, _ = auto_match_credits(load_project(manual_yaml), [1])
+    assert cfg_m.episodes[0].preview_range == (1410.0, None)
+    assert manual_yaml.read_text(encoding="utf-8") == before_manual
+
+    default_dir = tmp_path / "default"
+    default_dir.mkdir()
+    (default_dir / "e1.mkv").write_bytes(b"mkv")
+    default_yaml = default_dir / "project.yaml"
+    default_yaml.write_text(
+        "show: 默认测试\nslug: d\ncredits:\n  default_preview_range: [1415.0, null]\n"
+        "episodes:\n  - number: 1\n    video: e1.mkv\n"
+        "    op_range: [0, 90]\n    ed_range: [1310, 1400]\n",
+        encoding="utf-8",
+    )
+    before_default = default_yaml.read_text(encoding="utf-8")
+    cfg_d, _ = auto_match_credits(load_project(default_yaml), [1])
+    assert cfg_d.episodes[0].preview_range is None
+    assert default_yaml.read_text(encoding="utf-8") == before_default

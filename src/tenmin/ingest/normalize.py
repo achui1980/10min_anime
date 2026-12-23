@@ -15,6 +15,7 @@ from tenmin.ingest.clean import (
     split_dual_track,
 )
 from tenmin.ingest.credits import find_credit_ranges, in_credit_window, is_credits
+from tenmin.ingest.preview import detect_preview_range, is_in_preview_range
 from tenmin.ingest.srt_parser import load_srt_detailed
 from tenmin.models import DialogueLine, DialogueTrack
 
@@ -155,6 +156,46 @@ def credit_range_source(
     return "inferred"
 
 
+def resolve_manual_preview_range(
+    episode_range: tuple[float, float | None] | None,
+    default_range: tuple[float, float | None] | None,
+    *,
+    duration: float | None = None,
+) -> tuple[float, float] | None:
+    """解析人工指定的下集预告区间（逐集手填优先于项目默认；支持开区间终点 None）。"""
+    chosen = episode_range if episode_range is not None else default_range
+    if chosen is None:
+        return None
+    start, raw_end = chosen
+    end = duration if raw_end is None else raw_end
+    if end is None:
+        return None
+    if duration is not None:
+        end = min(end, duration)
+    return (start, end) if end > start else None
+
+
+def preview_range_source(
+    episode_range: tuple[float, float | None] | None,
+    project_default: tuple[float, float | None] | None,
+    duration: float | None,
+) -> Literal["episode", "project", "inferred"]:
+    """下集预告三级优先级里实际生效的是哪一级。"""
+    if (
+        episode_range is not None
+        and resolve_manual_preview_range(episode_range, None, duration=duration)
+        is not None
+    ):
+        return "episode"
+    if (
+        episode_range is None
+        and resolve_manual_preview_range(None, project_default, duration=duration)
+        is not None
+    ):
+        return "project"
+    return "inferred"
+
+
 def build_track(
     srt_path: Path,
     *,
@@ -169,6 +210,7 @@ def build_track(
     duration: float | None = None,
     ingest: IngestConfig | None = None,
     credits: CreditsConfig | None = None,
+    preview_range: tuple[float, float | None] | None = None,
 ) -> DialogueTrack:
     """把 SRT 汇聚成标准化对白轨。
 
@@ -256,12 +298,44 @@ def build_track(
     if merge_lines:
         lines = merge_continuations(lines, ingest)
     inferred_op, inferred_ed = find_credit_ranges(lines, duration, cfg=credits)
+    op_final = manual_op or inferred_op
+    ed_final = manual_ed or inferred_ed
+
+    manual_preview = resolve_manual_preview_range(
+        preview_range, credits.default_preview_range, duration=duration
+    )
+    if manual_preview is not None:
+        resolved_preview = manual_preview
+    elif (
+        preview_range is None
+        and preview_range_source(
+            preview_range, credits.default_preview_range, duration
+        )
+        == "inferred"
+        and credits.auto_detect
+    ):
+        resolved_preview = detect_preview_range(
+            cues, duration=duration, episode=episode, ed_range=ed_final
+        )
+    else:
+        resolved_preview = None
+
+    if resolved_preview is not None:
+        lines = [
+            ln.model_copy(update={"kind": "credits"})
+            if is_in_preview_range(ln.start, ln.end, resolved_preview)
+            and ln.kind not in ("credits", "noise")
+            else ln
+            for ln in lines
+        ]
+
     return DialogueTrack(
         episode=episode,
         source=source,
         duration=duration,
-        op_range=manual_op or inferred_op,
-        ed_range=manual_ed or inferred_ed,
+        op_range=op_final,
+        ed_range=ed_final,
+        preview_range=resolved_preview,
         lines=lines,
         skipped_blocks=parsed.skipped_blocks,
         clamped_cues=parsed.clamped_cues,
