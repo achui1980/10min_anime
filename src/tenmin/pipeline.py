@@ -2081,6 +2081,7 @@ async def run_pipeline(
     episode 不传（None）时是批量模式：script/docgen/voice/timeline/audio/render
     都会对 cfg.episodes 里注册的每一集分别跑一遍。传了具体集数时是单集模式：
     只处理这一集（ingest/signals 仍然是全局阶段，一直处理所有已注册的集）。
+    批量模式下，script 校验重试耗尽会记录 warning 并跳过该集后续阶段；其他错误仍会中止运行。
 
     **script 阶段的多集并发**（`llm.script_concurrency`）：编排保持「按集纵向」，
     只给 script 加一个**有界预取窗口** —— 走到第 i 集时确保前 `i + concurrency` 集的
@@ -2360,7 +2361,18 @@ async def run_pipeline(
                     reporter.stage_skip("script")
                 else:
                     reporter.stage_start("script")
-                    _, stage_warnings = await task
+                    try:
+                        _, stage_warnings = await task
+                    except ScriptValidationError as error:
+                        if episode is not None:
+                            raise
+                        warnings.append(
+                            f"E{number:02d}：script 校验重试耗尽，已跳过本集后续阶段：{error}"
+                        )
+                        reporter.episode_done(
+                            number, number_to_index[number], len(target_numbers)
+                        )
+                        continue
                     warnings.extend(stage_warnings)
                     reporter.stage_done("script")
 

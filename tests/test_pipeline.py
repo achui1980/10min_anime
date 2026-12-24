@@ -2685,6 +2685,40 @@ async def test_run_pipeline_keeps_earlier_deliverables_when_a_later_script_fails
 
 
 @pytest.mark.asyncio
+async def test_batch_continues_after_script_validation_exhaustion(
+    project, golden_srt_path, monkeypatch
+):
+    """批量模式只跳过校验耗尽的那集，后续集仍应完整处理。"""
+    _three_episode_project(project, golden_srt_path)
+    project.llm.script_concurrency = 1
+    real_run_script = run_script
+
+    async def fail_second_episode(cfg, provider, episode, **kwargs):
+        if episode == 2:
+            raise ScriptValidationError(
+                "全片留白 9 处，超过上限 8；最后一版已存到 E02.rejected.json"
+            )
+        return await real_run_script(cfg, provider, episode, **kwargs)
+
+    monkeypatch.setattr("tenmin.pipeline.run_script", fail_second_episode)
+    warnings = await run_pipeline(
+        project, EpisodeAwareProvider(fake_script_response), only=V1_STAGES
+    )
+
+    paths = Paths(project.root)
+    assert not paths.script(2).exists()
+    assert not paths.table(2).exists()
+    for number in (1, 3):
+        assert paths.script(number).exists()
+        assert paths.table(number).exists()
+        assert paths.narration(number).exists()
+    assert len(warnings) == 1
+    assert "E02" in warnings[0]
+    assert "跳过本集后续阶段" in warnings[0]
+    assert "E02.rejected.json" in warnings[0]
+
+
+@pytest.mark.asyncio
 async def test_run_pipeline_cancels_pending_script_tasks_when_a_stage_fails(
     project, golden_srt_path, monkeypatch
 ):
