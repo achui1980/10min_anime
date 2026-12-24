@@ -130,7 +130,8 @@ def _bucket_runs(track: DialogueTrack, window: float) -> list[list[int]]:
     """
     bucket_count = int(track.duration // window)
     blocks = [
-        b for b in (track.op_range, track.ed_range, track.preview_range) if b is not None
+        *(b for b in (track.op_range, track.ed_range, track.preview_range) if b is not None),
+        *track.exclude_ranges,
     ]
     runs: list[list[int]] = []
     for index in range(bucket_count):

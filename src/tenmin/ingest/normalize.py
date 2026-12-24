@@ -188,6 +188,58 @@ def preview_range_source(
     return "inferred"
 
 
+def resolve_exclude_ranges(
+    episode_ranges: list[tuple[float, float | None]] | None,
+    default_ranges: list[tuple[float, float | None]],
+    *,
+    duration: float | None = None,
+) -> list[tuple[float, float]]:
+    """解析手工剔除区间列表（单集非 None 整体覆盖项目级，写 [] 可显式清空）。"""
+    if duration is not None and duration <= 0:
+        return []
+    raw_list = episode_ranges if episode_ranges is not None else default_ranges
+    if not raw_list:
+        return []
+    resolved: list[tuple[float, float]] = []
+    for raw_start, raw_end in raw_list:
+        start = max(0.0, float(raw_start))
+        if duration is not None:
+            start = min(start, duration)
+        end_val = duration if raw_end is None else float(raw_end)
+        if end_val is None:
+            continue
+        if duration is not None:
+            end_val = min(end_val, duration)
+        if end_val > start:
+            resolved.append((start, end_val))
+    if not resolved:
+        return []
+    resolved.sort()
+    merged: list[tuple[float, float]] = [resolved[0]]
+    for start, end in resolved[1:]:
+        prev_s, prev_e = merged[-1]
+        if start <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def exclude_ranges_source(
+    episode_ranges: list[tuple[float, float | None]] | None,
+    project_default: list[tuple[float, float | None]],
+    duration: float | None,
+) -> Literal["episode", "project"] | None:
+    """报告当前生效的 exclude_ranges 来自哪一级；无生效区间返回 None。"""
+    if episode_ranges is not None:
+        if resolve_exclude_ranges(episode_ranges, [], duration=duration):
+            return "episode"
+        return None
+    if resolve_exclude_ranges(None, project_default, duration=duration):
+        return "project"
+    return None
+
+
 def build_track(
     srt_path: Path,
     *,
@@ -203,6 +255,7 @@ def build_track(
     ingest: IngestConfig | None = None,
     credits: CreditsConfig | None = None,
     preview_range: tuple[float, float | None] | None = None,
+    exclude_ranges: list[tuple[float, float | None]] | None = None,
 ) -> DialogueTrack:
     """把 SRT 汇聚成标准化对白轨。
 
@@ -318,6 +371,21 @@ def build_track(
             for ln in lines
         ]
 
+    resolved_excludes = resolve_exclude_ranges(
+        exclude_ranges, credits.exclude_ranges, duration=duration
+    )
+    if resolved_excludes:
+        lines = [
+            ln.model_copy(update={"kind": "credits"})
+            if any(
+                is_in_preview_range(ln.start, ln.end, ex_range)
+                for ex_range in resolved_excludes
+            )
+            and ln.kind not in ("credits", "noise")
+            else ln
+            for ln in lines
+        ]
+
     return DialogueTrack(
         episode=episode,
         source=source,
@@ -325,6 +393,7 @@ def build_track(
         op_range=op_final,
         ed_range=ed_final,
         preview_range=resolved_preview,
+        exclude_ranges=resolved_excludes,
         lines=lines,
         skipped_blocks=parsed.skipped_blocks,
         clamped_cues=parsed.clamped_cues,

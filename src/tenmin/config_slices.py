@@ -153,6 +153,8 @@ def _episode_payload(episode: EpisodeConfig, *, stage: str) -> dict[str, Any]:
         del dumped["hardsub"]
     if episode.preview_range is None or stage != "ingest":
         del dumped["preview_range"]
+    if episode.exclude_ranges is None or stage != "ingest":
+        del dumped["exclude_ranges"]
     return dumped
 
 
@@ -187,12 +189,11 @@ def slice_payload(cfg: ProjectConfig, stage: str, episode: EpisodeConfig | None)
             }
         else:
             data[entry] = dumped[entry]
-    if (
-        "credits" in data
-        and isinstance(data["credits"], dict)
-        and cfg.credits.default_preview_range is None
-    ):
-        data["credits"].pop("default_preview_range", None)
+    if "credits" in data and isinstance(data["credits"], dict):
+        if cfg.credits.default_preview_range is None:
+            data["credits"].pop("default_preview_range", None)
+        if not cfg.credits.exclude_ranges:
+            data["credits"].pop("exclude_ranges", None)
     return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
 
 

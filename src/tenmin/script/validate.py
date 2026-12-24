@@ -160,7 +160,59 @@ def _reject_reason(clip: Clip, track: DialogueTrack, cfg: ValidateConfig) -> str
             return (
                 f"clip {clip.start:.1f}-{clip.end:.1f} 有 {ratio:.0%} 落在{name}内，丢弃"
             )
+    for ex_s, ex_e in track.exclude_ranges:
+        if _overlap(clip.start, clip.end, ex_s, ex_e) > 0:
+            return (
+                f"clip {clip.start:.1f}-{clip.end:.1f} "
+                f"触碰剔除区间 {ex_s:.1f}-{ex_e:.1f}s，丢弃"
+            )
     return None
+
+
+def _trim_or_reject_excluded(
+    clip: Clip,
+    exclude_ranges: list[tuple[float, float]],
+    cfg: ValidateConfig,
+) -> tuple[str | None, list[str]]:
+    """对手工剔除区间做零容忍处理：边缘重叠自动裁切，整段落入或中间横跨直接丢弃。"""
+    if not exclude_ranges:
+        return None, []
+    orig_s, orig_e = clip.start, clip.end
+    notes: list[str] = []
+    for ex_s, ex_e in exclude_ranges:
+        if _overlap(clip.start, clip.end, ex_s, ex_e) <= 0:
+            continue
+        if ex_s <= clip.start and clip.end <= ex_e:
+            return (
+                f"clip {orig_s:.1f}-{orig_e:.1f} 落在剔除区间 "
+                f"{ex_s:.1f}-{ex_e:.1f}s 内，丢弃",
+                [],
+            )
+        if clip.start < ex_s and ex_e < clip.end:
+            return (
+                f"clip {orig_s:.1f}-{orig_e:.1f} 横跨剔除区间 "
+                f"{ex_s:.1f}-{ex_e:.1f}s，丢弃",
+                [],
+            )
+        if ex_s <= clip.start < ex_e < clip.end:
+            clip.start = round(ex_e, 3)
+            notes.append(
+                f"clip {orig_s:.1f}-{orig_e:.1f} 起点压在剔除区间 "
+                f"{ex_s:.1f}-{ex_e:.1f}s 内，自动裁切为 {clip.start:.1f}-{clip.end:.1f}"
+            )
+        elif clip.start < ex_s < clip.end <= ex_e:
+            clip.end = round(ex_s, 3)
+            notes.append(
+                f"clip {orig_s:.1f}-{orig_e:.1f} 终点压在剔除区间 "
+                f"{ex_s:.1f}-{ex_e:.1f}s 内，自动裁切为 {clip.start:.1f}-{clip.end:.1f}"
+            )
+    if notes and clip.duration < cfg.min_clip_seconds:
+        return (
+            f"clip {orig_s:.1f}-{orig_e:.1f} 裁去剔除区间后仅剩 "
+            f"{max(0.0, clip.duration):.2f} 秒（短于下限 {cfg.min_clip_seconds} 秒），丢弃",
+            [],
+        )
+    return None, notes
 
 
 class AnchorIndex:
@@ -622,6 +674,24 @@ def _check_narration(beat: Beat) -> list[str]:
     return [f"{beat.label}：旁白为空，这一段不会有配音（只有画面）"]
 
 
+def _check_excluded_clips(
+    beat: Beat, tracks: dict[int, DialogueTrack]
+) -> list[str]:
+    warnings: list[str] = []
+    for clip in beat.clips:
+        track = tracks.get(clip.episode)
+        if track is None or not track.exclude_ranges:
+            continue
+        for ex_s, ex_e in track.exclude_ranges:
+            if _overlap(clip.start, clip.end, ex_s, ex_e) > 0:
+                warnings.append(
+                    f"{beat.label}：clip {clip.start:.1f}-{clip.end:.1f} "
+                    f"压在剔除区间 {ex_s:.1f}-{ex_e:.1f}s 上"
+                )
+                break
+    return warnings
+
+
 def check_script(
     script: Script,
     tracks: dict[int, DialogueTrack],
@@ -646,6 +716,7 @@ def check_script(
     warnings.extend(_check_timeline_order(script, cfg))
     for beat in script.beats:
         warnings.extend(_check_narration(beat))
+        warnings.extend(_check_excluded_clips(beat, tracks))
         warnings.extend(_check_hold_quotes(beat, tracks))
         warnings.extend(_check_anchor_coverage(beat, indexes))
         warnings.extend(_check_cue_offsets(beat, rate))
@@ -737,12 +808,21 @@ def repair_script(
             anchor_warnings = _apply_anchor(
                 clip, track, indexes[clip.episode], beat.label, cfg
             )
+            ex_reject, ex_notes = _trim_or_reject_excluded(
+                clip, track.exclude_ranges, cfg
+            )
+            if ex_reject is not None:
+                clip_warnings.extend(anchor_warnings)
+                clip_warnings.append(f"{beat.label}：{ex_reject}")
+                continue
             reason = _reject_reason(clip, track, cfg)
             if reason is not None:
                 clip_warnings.extend(anchor_warnings)
                 clip_warnings.append(f"{beat.label}：{reason}")
                 continue
             clip_warnings.extend(anchor_warnings)
+            for note in ex_notes:
+                clip_warnings.append(f"{beat.label}：{note}")
 
             report = reports.get(clip.episode)
             if report is None and clip.episode not in reported_missing:

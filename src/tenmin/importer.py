@@ -688,6 +688,7 @@ def infer_ranges(
         ingest=cfg.ingest,
         credits=oped_credits,
         preview_range=None,
+        exclude_ranges=existing.exclude_ranges if existing is not None else None,
     )
 
     op_range, ed_range = track.op_range, track.ed_range

@@ -31,7 +31,11 @@ from tenmin.content_check.models import CheckOutcome, ContentCheckError
 from tenmin.content_check.service import check_video
 from tenmin.ingest import ocr_audit, ocr_batch
 from tenmin.ingest.asr import ASRError
-from tenmin.ingest.normalize import credit_range_source, preview_range_source
+from tenmin.ingest.normalize import (
+    credit_range_source,
+    exclude_ranges_source,
+    preview_range_source,
+)
 from tenmin.ingest.ocr import OCRError, OCRUnavailableError
 from tenmin.mask import MaskError, load_mask, normalize, save_mask
 from tenmin.mask_apply import apply_mask, load_spec
@@ -140,6 +144,7 @@ PROJECT_TEMPLATE_HEADER = """\
 #     op_range: null
 #     ed_range: null
 #     preview_range: null
+#     exclude_ranges: null
 #     hardsub: null
 """
 
@@ -504,6 +509,14 @@ def inspect(
         track.duration,
     )
     typer.echo(f"  下集预告：{track.preview_range}（{_RANGE_SOURCE_LABEL[pv_source]}）")
+    ex_source = exclude_ranges_source(
+        ep_cfg.exclude_ranges if ep_cfg is not None else None,
+        cfg.credits.exclude_ranges,
+        track.duration,
+    )
+    if track.exclude_ranges or ex_source is not None:
+        ex_label = _RANGE_SOURCE_LABEL[ex_source] if ex_source is not None else "未生效"
+        typer.echo(f"  剔除区间：{track.exclude_ranges}（{ex_label}）")
     if track.skipped_blocks or track.clamped_cues:
         typer.secho(
             f"  解析期坏数据：跳过 {track.skipped_blocks} 个无时间戳块、"

@@ -23,6 +23,7 @@ locale:
 #   op_range: null            # OP [起点秒, 终点秒]，如 [63, 153]。
 #   ed_range: null            # ED [起点秒, 终点秒]；建议与 OP 成对填写。
 #   preview_range: null       # 下集预告 [起点秒, 终点秒或 null]；null 自动检测。
+#   exclude_ranges: null      # 单集固定剔除区间列表，如 [[0, 5]]；null 继承项目级。
 #   hardsub: null             # true/false 显式声明硬字幕；null 跟随 ocr.enabled。
 episodes: []
 # 手写术语/人名表：原文 → 简中译名，如 猫猫: 猫猫；优先于翻译累积表。
@@ -126,6 +127,8 @@ credits:
   default_ed_range: null
   # 项目默认下集预告区间；如 [1400, null] 表示从 1400 秒到各集片尾。
   default_preview_range: null
+  # 项目级固定剔除区间列表，如 [[0, 5]] 剔除片头电视台/运营商信息；单集 exclude_ranges 可覆盖。
+  exclude_ranges: []
   # 手填区间前后供 staff 判定使用的余量，秒。
   manual_window_margin: 5.0
 

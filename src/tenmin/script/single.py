@@ -167,6 +167,8 @@ def build_credits_block(track: DialogueTrack) -> str:
     if track.preview_range is not None:
         s, e = track.preview_range
         lines.append(f"- 下集预告：{s:.1f}s – {e:.1f}s（禁止选用）")
+    for s, e in track.exclude_ranges:
+        lines.append(f"- 剔除区间：{s:.1f}s – {e:.1f}s（禁止选用）")
     return "\n".join(lines)
 
 

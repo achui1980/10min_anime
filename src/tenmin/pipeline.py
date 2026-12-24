@@ -571,6 +571,7 @@ def run_ingest(cfg: ProjectConfig) -> list[DialogueTrack]:
             ingest=cfg.ingest,
             credits=cfg.credits,
             preview_range=episode.preview_range,
+            exclude_ranges=episode.exclude_ranges,
         )
         _maybe_write_stage_b_preview(cfg, episode, track)
         # 内容不变就不写：保住旧 mtime，下游 signals/script 才不会被连带判过期。
@@ -629,7 +630,7 @@ async def run_ingest_corrected(
             glossary=cfg.glossary, convert_traditional=cfg.locale.convert_traditional,
             show_title=cfg.show, op_range=episode.op_range, ed_range=episode.ed_range,
             duration=_source_duration(cfg, episode), ingest=cfg.ingest, credits=cfg.credits,
-            preview_range=episode.preview_range,
+            preview_range=episode.preview_range, exclude_ranges=episode.exclude_ranges,
         )
         _maybe_write_stage_b_preview(cfg, episode, track)
         atomic.write_text_if_changed(
@@ -1499,6 +1500,7 @@ def _auto_match_previews(
                     duration=dur,
                     ingest=cfg.ingest,
                     credits=cfg.credits,
+                    exclude_ranges=ep.exclude_ranges,
                 )
             except (OSError, ValueError):
                 continue

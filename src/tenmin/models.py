@@ -181,6 +181,7 @@ class DialogueTrack(_StageModel):
     op_range: tuple[float, float] | None = None
     ed_range: tuple[float, float] | None = None
     preview_range: tuple[float, float] | None = None
+    exclude_ranges: list[tuple[float, float]] = Field(default_factory=list)
     lines: list[DialogueLine] = Field(default_factory=list)
     # 解析期丢掉/修补过的数据量。默认 0，所以缺这两个键的旧 dialogue.json 照样读得进来
     # （_StageModel 是 extra="forbid"，但缺字段走默认值不受影响）。

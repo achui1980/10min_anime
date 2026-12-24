@@ -51,7 +51,8 @@ def find_silent_gaps(
     track: DialogueTrack, *, cfg: SignalsConfig = DEFAULT_SIGNALS
 ) -> list[Signal]:
     blocks = [
-        b for b in (track.op_range, track.ed_range, track.preview_range) if b is not None
+        *(b for b in (track.op_range, track.ed_range, track.preview_range) if b is not None),
+        *track.exclude_ranges,
     ]
 
     signals: list[Signal] = []

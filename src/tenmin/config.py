@@ -75,6 +75,26 @@ def _validate_open_credit_range(
     return _validate_credit_range((start, end))
 
 
+def _reject_bool_in_range_list(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_bool_in_range(item)
+    return value
+
+
+def _validate_open_credit_ranges(
+    value: list[tuple[float, float | None]] | None,
+) -> list[tuple[float, float | None]] | None:
+    if value is None:
+        return None
+    checked: list[tuple[float, float | None]] = []
+    for item in value:
+        validated = _validate_open_credit_range(item)
+        if validated is not None:
+            checked.append(validated)
+    return checked
+
+
 class StrictModel(BaseModel):
     """project.yaml 里的配置模型拒绝未知字段；Settings 独立保持 extra="ignore"。"""
 
@@ -95,6 +115,8 @@ class EpisodeConfig(StrictModel):
     ed_range: tuple[float, float] | None = None
     # 片尾下集预告区间，支持 [start, end] 或 [start, null]（null = 直达片尾）。
     preview_range: tuple[float, float | None] | None = None
+    # 手工强制剔除区间列表（如片头 0-5 秒运营商/电视台信息），None 表示沿用项目级 credits.exclude_ranges，写 [] 表示本集清空。
+    exclude_ranges: list[tuple[float, float | None]] | None = None
     # 这一集的画面上有没有烧进去的字幕。None = 跟随项目级的 ocr.enabled；写 true/false
     # 就只管这一集（同一部番里混着别的字幕组片源时用）。判定只有一个入口：
     # ProjectConfig.hardsub_enabled。
@@ -118,6 +140,18 @@ class EpisodeConfig(StrictModel):
         cls, value: tuple[float, float | None] | None
     ) -> tuple[float, float | None] | None:
         return _validate_open_credit_range(value)
+
+    @field_validator("exclude_ranges", mode="before")
+    @classmethod
+    def _reject_exclude_ranges_bool(cls, value: Any) -> Any:
+        return _reject_bool_in_range_list(value)
+
+    @field_validator("exclude_ranges")
+    @classmethod
+    def _check_exclude_ranges(
+        cls, value: list[tuple[float, float | None]] | None
+    ) -> list[tuple[float, float | None]] | None:
+        return _validate_open_credit_ranges(value)
 
     @property
     def has_source(self) -> bool:
@@ -318,6 +352,8 @@ class CreditsConfig(StrictModel):
     default_ed_range: tuple[float, float | None] | None = None
     # 项目级默认下集预告区间，同样允许终点写 null 直达片尾。
     default_preview_range: tuple[float, float | None] | None = None
+    # 手工强制剔除区间列表（例如 [[0, 5]] 剔除片头运营商/电视台台标信息），允许终点写 null 直达片尾。
+    exclude_ranges: list[tuple[float, float | None]] = Field(default_factory=list)
     # 手填区间两侧各留这么多秒余量。staff 名单常常比肉眼判断的「OP 结束」再多跑
     # 几秒，而手填值是按秒估的；实测 saijo2/E01 的 staff 行落在 [281,368] 内，
     # 5 秒余量足够吸收「按整秒估」带来的偏差，又不至于把真台词卷进来。
@@ -341,6 +377,19 @@ class CreditsConfig(StrictModel):
         cls, value: tuple[float, float | None] | None
     ) -> tuple[float, float | None] | None:
         return _validate_open_credit_range(value)
+
+    @field_validator("exclude_ranges", mode="before")
+    @classmethod
+    def _reject_default_exclude_bool(cls, value: Any) -> Any:
+        return _reject_bool_in_range_list(value)
+
+    @field_validator("exclude_ranges")
+    @classmethod
+    def _check_default_exclude_ranges(
+        cls, value: list[tuple[float, float | None]]
+    ) -> list[tuple[float, float | None]]:
+        checked = _validate_open_credit_ranges(value)
+        return [] if checked is None else checked
 
 
 class SignalsConfig(StrictModel):
