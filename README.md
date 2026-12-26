@@ -13,6 +13,11 @@
 `docs/superpowers/specs/2026-09-21-tenmin-asr-translate-design.md`，硬字幕 OCR 见
 `docs/superpowers/specs/2026-10-01-hardsub-ocr-design.md`。
 
+> **使用手册与参考文档**
+> - **[完整使用手册（桌面端 GUI + 命令行 CLI）](docs/user-guide.md)**：环境安装、双端操作全流程、免截图智能 OP/ED、下集预告剔除与 C 段保留、`exclude_ranges` 台标剔除、人工精修闭环与 FAQ
+> - **[全量配置模板](project.example.yaml)** 与 **[配置字段参考](docs/config-reference.md)**
+> - **[画面遮罩打码细则](docs/mask-annotation.md)**（成片局部模糊重渲染与独立视频打码）
+
 ## 核心思路
 
 动画的演出语法是「该炫的时候不说话」。所以**长时间没有字幕的段落就是视觉高光**——
@@ -25,8 +30,9 @@
 ## 安装
 
 ```bash
-uv sync
-export TENMIN_GEMINI_API_KEY=your-key
+uv sync --locked
+# 默认模型为 minimax（MiniMax-M3）；也可在 .env 中配置 TENMIN_GEMINI_API_KEY / TENMIN_OPENAI_API_KEY
+export TENMIN_MINIMAX_API_KEY=your-key
 ```
 
 生肉片源（没有字幕、要靠语音转写）另外装一个 extra，它会把 torch 一起拽进来、几个 G：
@@ -182,13 +188,15 @@ uv run tenmin run --help
 | 命令 | 用途 | 是否需要项目 |
 |---|---|---|
 | `tenmin init <slug>` | 创建项目配置与字幕目录 | 创建新项目 |
+| `tenmin import <slug> <目录>` | 批量配对视频与字幕、识别集号与 OP/ED/下集预告，确认后登记并运行 | 是 |
 | `tenmin run <slug>` | 登记素材、运行或重跑制作管线，也可只检查已有成片 | 是 |
-| `tenmin inspect <slug> --episode N` | 查看对白来源、OP/ED 区间、无字幕间隙与高能点 | 是 |
+| `tenmin inspect <slug> --episode N` | 查看对白来源、OP/ED/下集预告/剔除区间、无字幕间隙与高能点 | 是 |
+| `tenmin glossary <slug> --subject ID` | 按 animeko 条目 ID 拉取角色名，写入 `project.yaml` 的 `glossary`（日文名 → 中文名） | 是 |
+| `tenmin mask <slug> --episode N` | 查看、导入或清除成片的高斯模糊遮罩标注（配合 `render` 重渲染） | 是 |
 | `tenmin ocr <文件或目录>...` | 批量将画面硬字幕识别成 SRT，可选 AI 校对 | 否 |
 | `tenmin ocr-audit <视频>` | 抽查 AI 校对改过的字幕：原文→校对后对照、截图、逐条标记改对/改错 | 否 |
-| `tenmin glossary <slug> --subject ID` | 按 animeko 条目 ID 拉取角色名，写入 `project.yaml` 的 `glossary`（日文名 → 中文名） | 否 |
 | `tenmin check-content <视频>` | 本地内容评级，生成截图、分数与 HTML 报告 | 否 |
-| `tenmin import <slug> <目录>` | 批量配对视频与字幕、识别集号与 OP/ED，确认后登记并运行 | 是 |
+| `tenmin mask-apply <视频>` | 不经制作管线，直接拿遮罩标注给任意本地视频打高斯模糊码 | 否 |
 
 ### 创建项目：`init`
 
@@ -274,8 +282,8 @@ uv run --extra ocr tenmin ocr "视频.mp4" --ai-correct
 | `--force` | 已有结果也重新识别 |
 | `--ai-correct` | 用 LLM 校对 OCR 文字，需对应 API key |
 | `--asr-assist` | 校对时附上日语语音转写确认读音（需 `--ai-correct`） |
-| `--llm-provider <服务>` | 校对服务：`gemini` / `minimax` / `openai_compatible`，默认 `gemini` |
-| `--llm-model <模型>` | 校对模型，默认 `gemini-3.6-flash` |
+| `--llm-provider <服务>` | 校对服务：`minimax` / `gemini` / `openai_compatible`，默认 `minimax` |
+| `--llm-model <模型>` | 校对模型，默认 `MiniMax-M3` |
 | `--llm-base-url <地址>` | OpenAI 兼容服务地址 |
 
 ### 独立视频内容检查：`check-content`
@@ -497,22 +505,21 @@ credits:
 `null` 的侧继续目录发现。显式路径不存在或图片读不出来，会在 LLM 兜底及任何导入写入前
 报错，修正路径或移除该配置后再导入。
 
-有参考截图的侧使用画面+音频匹配，没有截图的侧使用字幕推断；画面匹配失败不会回落字幕。
+有参考截图的侧使用画面+音频匹配（画面匹配失败保留失败结果，不会回落）；没有配置截图的侧默认进入免截图智能检测（`credits.auto_detect: true`：容器章节标记优先，2 集及以上自动做跨集音频自相似对齐），仍无证据时回落字幕推断。
 截图选你希望作为 OP/ED 起点的、有辨识度的画面，避开纯黑场或通用 logo。
 程序定位的是截图对应的画面；如果截图取在歌曲开始后几秒，得到的起点也会相应偏后。
-只有 OP 与 ED 都成功且
-没有生效的手填区间时，才成对写入逐集建议；单集 OP 长度按 `credits.op_length`（默认 90 秒）估计，会在预览中标明。写入的起止时间都向下取整到整秒（63.5 → 63）。
+常规情况下 OP 与 ED 都成功且没有生效的手填区间时成对写入逐集配置；当容器章节完整编目或跨集已同时锁定 OP 与 ED 两首主曲而某特殊集（如季终集无常规 ED）仅有一侧时，支持受控单侧写入。单集手工截图 OP 长度按 `credits.op_length`（默认 90 秒）估计，会在预览中标明。OP/ED 起止时间向下取整到整秒（63.5 → 63），同时自动检测片尾下集预告 `preview_range`（0.1 秒精度，保护前置正片 C 段）。
 
-`tenmin run` 也会用这两张截图：ingest 前，某集 `op_range`/`ed_range` 都没填、项目级 `default_*_range` 也没填时，自动按截图匹配，OP 与 ED 都识别成功才一起写回 `project.yaml`（同样向下取整），否则警告并按字幕推断、不中断。已经填了区间的集不会再算。
+`tenmin run` 也会执行同一套自动匹配：ingest 前，某集 `op_range`/`ed_range` 都没填、项目级 `default_*_range` 也没填时，自动按「手工参考截图 → 容器章节 → 跨集音频对齐（含 `meta/audio-themes/` 历史缓存）」匹配并写回本次运行的目标集 `project.yaml`，否则按盲窗/字幕推断继续、不中断。已经填了区间的集不会再算。
 
-ED 起点仍由截图在最后 180 秒中定位。多集成功匹配时，从各自起点读取到片尾的音频
+ED 起点在手工截图路径下由截图在最后 180 秒中定位。多集成功匹配时，从各自起点读取到片尾的音频
 （最长 180 秒），用传统频带包络与相关性比较共同歌曲：歌曲之后换成本集 C 段/预告音频时，
 ED 终点停在共同歌曲结束处；有足够持续匹配证据一直到本集 EOF 时，片尾作为实测终点。
 较短集的 EOF 只确认该集，不能替更长集确认歌曲终点。单集不读音频，或跨集匹配证据不足时，
 保留到片尾的兜底并标明「ED 终点按片尾估计（可能包含 C 段/预告）」。预览分别显示
 OP 长度与 ED 终点是音频实测还是估计。音频解码失败属于识别失败：参考集失败影响该侧全部
 匹配集，对比集失败只影响自身；缺少 ffmpeg 仍直接报错。
-这两个截图配置**仅用于 import**，不改变 `tenmin run` 的识别行为，也不触发已有阶段重跑。
+截图与 `auto_detect` 旋钮均在阶段切片排除列表中，修改路径或开关本身不触发已有存量阶段重跑。
 
 #### OP/ED 的判断依据
 
@@ -616,9 +623,8 @@ uv run --extra ocr --extra rapidocr tenmin ocr "视频.mp4" --engine vision_rapi
 - **`E{NN}.ocr.srt` 跟 `.asr.srt` 一样只按 mtime 复用、不看 `ocr` 配置**：认错的字直接手改
   那份文件，下次照样复用；改了 `ocr.*` 参数想重认，得自己 `rm work/<slug>/srt/E11.ocr.srt`。
   切换 `engine` 也一样；管线 `--force` 不会使这份 OCR 缓存失效。先备份手改内容，再删除原稿重认。
-- **要手填 OP/ED 区间**（见「标注 OP / ED 区间」）：OCR 会把画面**居中**的 staff 字（监督、
-  原作、ED 里的大块名单）一起认进来，左右两侧的才会被自动挡掉；剩下那批靠手填的
-  `op_range` / `ed_range` 或 `credits.default_*` 去剔除。
+- **OP/ED 区间剔除**（见「标注 OP / ED、下集预告与固定剔除区间」）：OCR 会把画面**居中**的 staff 字（监督、
+  原作、ED 里的大块名单）一起认进来，左右两侧的才会被自动挡掉；2 集及以上（或带容器章节）时默认开启的 `credits.auto_detect` 会自动锁定并写回 `op_range` / `ed_range`，单集无章节时则建议手填 `op_range` / `ed_range` 或 `credits.default_*` 去剔除。
 - **那一集不能写 `srt:`**：手传 SRT 排在最前面，写了就不会走到 OCR。
 - 声明了硬字幕、但片源带的是**位图**字幕轨（PGS / VobSub）时会报错：字幕轨分枝排在 OCR
   前面，抽不出来就停在那里，不会自动换到 OCR。提示会让你手传 `--srt`，或者把片源里的字幕轨
@@ -713,7 +719,7 @@ uv run tenmin ocr ep01.mp4 --crop-top 0.65 --force
 | `--crop-bottom` | 不限 | 同上表的 `crop_bottom` |
 | `--ai-correct` | 关 | 识别后用 AI 校对文字，失败仍交付原稿 |
 | `--asr-assist` | 关 | 校对时附上日语语音转写（需 `--ai-correct` 与 asr extra） |
-| `--llm-provider` / `--llm-model` | `gemini` / `gemini-3.6-flash` | 独立命令的校对服务和模型 |
+| `--llm-provider` / `--llm-model` | `minimax` / `MiniMax-M3` | 独立命令的校对服务和模型 |
 | `--llm-base-url` | 无 | OpenAI 兼容服务地址 |
 
 - 输出名带语言后缀：简体 `<文件名>.zh-Hans.srt`，繁体 `<文件名>.zh-Hant.srt`，两种都跑也不会互相覆盖。
@@ -814,13 +820,15 @@ glossary:
 `zh/glossary.json` 是 script 阶段的新鲜度输入，所以它的内容真变了才会刷 mtime
 （否则一次 10 集的批处理会把前几集刚写好的解说稿全部判旧、下次白付好几次 LLM 费）。
 
-生肉路径下**必须手填 OP/ED 区间**（见下一节），这不是可选优化：片尾识别的全部判据都是
+生肉路径下**必须有明确的 OP/ED 区间**（见下一节）：片尾字幕推断的全部判据都是
 「字幕组打在屏幕上的文字」特征（`©`、`作曲：`、`製作委員会`、人名罗列），而语音转写一条
-都不会产出——它把主题曲**歌词**转成了正常对白，不填的话解说稿会拿歌词当剧情素材。
+都不会产出——它把主题曲**歌词**转成了正常对白。有 2 集及以上素材（或容器带章节）时，默认的 `credits.auto_detect: true` 会自动跨集对齐音频并写回 `op_range` / `ed_range`；若只有单集且无容器章节，请务必手填区间，否则解说稿会拿主题曲歌词当剧情素材。
 
-## 标注 OP / ED 区间
+## 标注 OP / ED、下集预告与固定剔除区间
 
-片头曲（OP）与片尾曲（ED）的区间有三级回退，**越靠前的优先**：
+> **免截图自动检测已默认开启（`credits.auto_detect: true`）**：当有 2 集及以上素材（或单集容器自带章节标记）时，`tenmin import` 与 `tenmin run` 会自动通过**容器章节 + 跨集音频自相似对齐**锁定每集 `op_range` / `ed_range`，并通过章节与原始字幕锚点自动识别片尾 `preview_range`（下集预告）同时保留正片 C 段；若有片头 `0–5` 秒电视台/运营商信息，可在 `credits.exclude_ranges: [[0, 5]]` 配置零容忍硬剔除。完整优先级与配置示例见 **[使用手册第 6 节](docs/user-guide.md#6-oped下集预告c-段保留与台标剔除配置)**。
+
+`ingest` 消费 `op_range` / `ed_range` 时的三级回退关系如下（前置自动匹配写回 `episodes[].op_range` / `ed_range` 后即命中第 1 级），**越靠前的优先**：
 
 ```yaml
 show: 我是不才恶女
