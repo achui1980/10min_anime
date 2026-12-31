@@ -4,10 +4,10 @@
 
 ## 项目是做什么的
 
-tenmin（10 分钟看番剧）：把番剧字幕（SRT）或生肉视频 + 视频，自动加工成"解说方案"文档 + 配音 + 烧字幕的成片。CLI 共 11 个阶段，制作阶段通常靠文件 mtime 决定要不要重跑，末尾可选 check 由检查服务验证缓存身份和完整性：
+tenmin（10 分钟看番剧）：把番剧字幕（SRT）或生肉视频 + 视频，自动加工成"解说方案"文档 + 配音 + 烧字幕的成片。CLI 共 12 个阶段，制作阶段通常靠文件 mtime 决定要不要重跑，末尾可选 check 由检查服务验证缓存身份和完整性：
 
 ```
-ingest → translate → signals → events → script → docgen → voice → timeline → audio → render → check
+ingest → translate → signals → events → script → docgen → voice → alignment → timeline → audio → render → check
 ```
 
 - `ingest`：解析 SRT，生成对白轨（`01_dialogue/`）。**对白轨从哪来是四岔**（`ingest/resolve.py`）：手传 SRT → 视频里的软字幕轨直抽（`E{NN}.embedded.srt`，每次重抽）→ 声明了硬字幕时画面 OCR（`E{NN}.ocr.srt`，按 mtime 复用；只在 `cfg.hardsub_enabled(episode)` 为真时走，跑不了就报错、**不回落到语音转写**）→ 语音转写（`E{NN}.asr.srt`，按 mtime 复用）。四条都归一成一个 SRT 路径，所以 `build_track` 的形态不变；`DialogueTrack.source` 记的是 `"srt"` / `"ocr"` / `"asr"`（`ocr` 跟 `srt` 一样过 OpenCC 繁转简，`asr` 不过）。
@@ -17,6 +17,7 @@ ingest → translate → signals → events → script → docgen → voice → 
 - `script`：调用 LLM，把信号转成分幕解说稿（`03_script/`）。
 - `docgen`：把 script.json 渲染成人类可读的对照表 + 纯配音文本（`out/`）。
 - `voice`：调用 TTS（edge-tts），把配音文本合成语音（`04_voice/`）。
+- `alignment`：CLI 可选，按解说字幕匹配同集对白（`04_voice/`）。`CLI_STAGES` 含 events 和 alignment，兼容 `STAGES` 仍为 10 项。仅 CLI run/import 传 `cli_auto_alignment=True`，按 `alignment.enabled`（默认关）在执行 timeline 时准备绑定；共享 `run_pipeline` 默认不自动准备。`--only alignment` / `--from alignment` 显式启用，只有显式启用加 `--force` 才强制刷新模型结果。
 - `timeline`：根据真实配音时长重新计算时间轴，生成字幕（`05_timeline/`）。
 - `audio`：原声压低（ducking）+ 配音叠加混音（`06_audio/`）。
 - `render`：一次性剪辑、拼接、烧字幕、合成音轨，出片（`07_render/`）。
@@ -58,9 +59,9 @@ cat /path/to/zscaler_ca_bundle.pem >> .venv/lib/python3.14/site-packages/certifi
 
 ## 代码结构
 
-- `src/tenmin/config.py`：`ProjectConfig`（20 个字段）与它的 12 个子 config（`.locale` / `.llm` / `.ingest` / `.credits` / `.signals` / `.validate_script` / `.render` / `.asr` / `.ocr` / `.content_check` / `.speaker_labels` / `.events`）、`EpisodeConfig`，`Settings`（`BaseSettings`，读 `.env`，`env_prefix="TENMIN_"`）。**全项目所有「经验阈值」的唯一权威来源**；分家的判据是「这部番想要什么」的创作旋钮进 config，「物理上不可能／数据坏了」的合法性边界留在各模块的模块级常量里。各阶段模块只保留 `DEFAULT_XXX.field` 的模块级别名。改了子 config 的个数就来改这句数字（判据是 `ProjectConfig.model_fields` 里注解是 `BaseModel` 子类的那些）。
+- `src/tenmin/config.py`：`ProjectConfig`（21 个字段）与它的 13 个子 config（`.locale` / `.llm` / `.ingest` / `.credits` / `.signals` / `.validate_script` / `.render` / `.asr` / `.ocr` / `.content_check` / `.speaker_labels` / `.events` / `.alignment`）、`EpisodeConfig`，`Settings`（`BaseSettings`，读 `.env`，`env_prefix="TENMIN_"`）。**全项目所有「经验阈值」的唯一权威来源**；分家的判据是「这部番想要什么」的创作旋钮进 config，「物理上不可能／数据坏了」的合法性边界留在各模块的模块级常量里。各阶段模块只保留 `DEFAULT_XXX.field` 的模块级别名。改了子 config 的个数就来改这句数字（判据是 `ProjectConfig.model_fields` 里注解是 `BaseModel` 子类的那些）。
 
-  这 14 个配置模型（项目、12 个子配置、集配置）继承 `StrictModel`（`extra="forbid"`）；`Settings` 除外，因为 `.env` 可含别的程序的变量。`load_project` 用 `_UniqueKeyLoader`（PyYAML SafeLoader + 同层重复键检查）；YAML 语法/重复键或 pydantic 校验失败都包装为 `ProjectConfigError(ValueError)`，点名文件和完整字段路径（如 `render.font_sise`、`episodes[0].op_rang`），未知字段给拼写建议。`EpisodeConfig` 可预填仅有集号/OP/ED、没有 srt/video 的条目；运行时按 `has_source` 判：批处理跳过并警告，单集运行要求 `--video`，inspect 标「未登记视频」；登记时合并同一条并保留 OP/ED。
+  这 15 个配置模型（项目、13 个子配置、集配置）继承 `StrictModel`（`extra="forbid"`）；`Settings` 除外，因为 `.env` 可含别的程序的变量。`load_project` 用 `_UniqueKeyLoader`（PyYAML SafeLoader + 同层重复键检查）；YAML 语法/重复键或 pydantic 校验失败都包装为 `ProjectConfigError(ValueError)`，点名文件和完整字段路径（如 `render.font_sise`、`episodes[0].op_rang`），未知字段给拼写建议。`EpisodeConfig` 可预填仅有集号/OP/ED、没有 srt/video 的条目；运行时按 `has_source` 判：批处理跳过并警告，单集运行要求 `--video`，inspect 标「未登记视频」；登记时合并同一条并保留 OP/ED。
 
   `AsrConfig` 只有 2 个字段（`model` / `language`），但有一条**不在代码里的操作约束**：`E{NN}.asr.srt` 的新鲜度只比源视频 mtime、**刻意不看 `AsrConfig`**，所以换了 `asr.model` 必须自己删那份 SRT。理由是它是一份人能手改的产物，按指纹失效会把手改静默冲掉。
 
@@ -174,11 +175,13 @@ cat /path/to/zscaler_ca_bundle.pem >> .venv/lib/python3.14/site-packages/certifi
 
 ## 测试
 
+改逐句绑定时区分两份摘要：`script/alignment_cache.py` 校验机器输入及独立人工覆盖（格式见 README「让画面跟着解说走」）；`pipeline.py` 把实际生效的绑定和剪辑阈值纳入 `.config/E{NN}.timeline-alignment.sha256`，仅在 timeline 与 ASS 都发布成功后记录消费，单跑 alignment 不更新。`render/alignment.py::apply_alignment` 只替换基础时间轴的 `segments`，音视频共用；改动后跑 `uv run pytest tests/test_alignment_media.py -q`（本地 ffmpeg/ffprobe、libass、libx264），核对解码帧序列及换源、留白音调边界。
+
 ```bash
 uv run pytest tests/ -q          # 全量跑，默认跳过需要真实 API key / 素材的标记测试
 ```
 
-`tests/` 目录：`test_config.py`、`test_llm.py`、`test_pipeline.py`、`test_cli.py`、`test_config_slices.py`、`test_render_*.py`、`test_content_check_*.py`、`test_rapid.py` 等，共 66 个 Python 文件（按 `tests/**/*.py` glob，含 conftest.py / fakes.py / __init__.py）。pytest markers（`pyproject.toml` 里是**六个**）。content-check 与 rapid 日常测试不下载模型；真实媒体回归在有 ffmpeg/ffprobe 时本地生成微型片段，否则逐项 skip；旋转用例另探测 `-display_rotation` 支持，仅不支持该参数时跳过该用例：
+`tests/` 目录：`test_config.py`、`test_llm.py`、`test_pipeline.py`、`test_cli.py`、`test_config_slices.py`、`test_render_*.py`、`test_content_check_*.py`、`test_rapid.py` 等，共 120 个 Python 文件（按 `tests/**/*.py` glob，含 conftest.py / fakes.py / __init__.py）。pytest markers（`pyproject.toml` 里是**六个**）。content-check 与 rapid 日常测试不下载模型；真实媒体回归在有 ffmpeg/ffprobe 时本地生成微型片段，否则逐项 skip；旋转用例另探测 `-display_rotation` 支持，仅不支持该参数时跳过该用例：
 
 - `llm`：需要真实 LLM API key（默认跳过），跑法：`TENMIN_GEMINI_API_KEY=xxx uv run pytest -m llm`。
 - `generalize`：需要额外的番剧 SRT fixture。

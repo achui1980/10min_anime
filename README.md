@@ -247,7 +247,7 @@ uv run --extra content-check tenmin run saijo --episode 2 --only check
 | `--only <阶段列表>` | 只运行指定阶段；可重复传或用逗号分隔，优先于 `--from` |
 | `--force` | 忽略制作阶段新鲜度与检查缓存，强制重跑 |
 
-CLI 阶段顺序：`ingest → translate → signals → events → script → docgen → voice → timeline → audio → render → check`。`events` 默认关闭。
+CLI 共 12 个阶段：`ingest → translate → signals → events → script → docgen → voice → alignment → timeline → audio → render → check`。`events` 和 `alignment` 默认关闭。
 自动 `check` 默认关闭；显式 `--only check` / `--from check` 会检查已有成片，
 `--only render` 只渲染。更多配置见[最终成片内容检查](#最终成片内容检查可选本地推理)。
 
@@ -287,6 +287,45 @@ uv run tenmin run saijo --episode 2 --only script --force
 ```
 
 开关关闭时，`--only events` 只查看或生成清单，后续单跑 `script` 不会使用它。要临时用于写稿，传 `--only events,script`，或用 `--from events` 一直跑到末尾（均需已有 signals）。有效分值变化会触发重新写稿，删除覆盖项可恢复机器评分。模型提取失败时，单独提取以非零状态退出；含写稿的流程会警告并按原提示词继续，下次再试。
+
+### 让画面跟着解说走：`alignment`（仅 CLI）
+
+已有稿件也能用。准备好同一集的对白轨、解说稿、`voice.json` 和它引用的 MP3 后，可先检查绑定，再决定是否出片。下面两条命令都能临时启用绑定，无需修改配置：
+
+```bash
+uv run tenmin run saijo --episode 2 --only alignment  # 只生成或校验绑定，时间轴和成片不变
+uv run tenmin run saijo --episode 2 --from alignment  # 应用绑定，继续跑时间轴、混音和渲染
+```
+
+要让 CLI `run` 和 `import` 在执行时间轴阶段时自动准备绑定，在 `project.yaml` 顶层设置：
+
+```yaml
+alignment: {enabled: true, max_backtrack_seconds: 5}
+```
+
+开启后 `--only timeline` 也会准备绑定；只跑 `audio` 或 `render` 直接使用已有时间轴。要恢复原剪辑，把 `enabled` 改回 `false`，再用 `--from timeline` 出片。共享 Python 入口 `run_pipeline` 默认关闭自动绑定。
+
+**费用和缓存。** 每集把解说字幕和有效对白发给项目 `llm`，缓存未命中时通常多一次调用，底层重试可能增加费用。用量见 `04_voice/E02.alignment.usage.json`。无候选对白时跳过；命中有效缓存时绑定阶段无需密钥。对白文本或时间、禁区、配音分块与切句、模型参数或提示词变化可能触发重算。仅配音时长变化且切句不变时可复用匹配，按新时间应用。只有显式选 `--only alignment` 或 `--from alignment` 再加 `--force` 才强制刷新绑定；`--only timeline --force` 仍复用有效绑定。
+
+**人工纠正。** 查看 `04_voice/E02.alignment.json`，将其中的 `digest` 原样复制到同目录新建的 `E02.alignment.overrides.json`。例如，假设第 3 条字幕是「他推开门，却没进去。」：
+
+```json
+{
+  "digest": "替换为机器文件里的完整 digest",
+  "cues": [
+    {"id": 3, "parts": [
+      {"text": "他推开门，", "dialogue_id": 42},
+      {"text": "却没进去。", "dialogue_id": 0}
+    ]}
+  ]
+}
+```
+
+`id` 按解说字幕从 1 编号。每条覆盖都要完整填写 `parts`，按顺序逐字拼回原句（含标点和空格）。`dialogue_id` 取 `01_dialogue/E02.dialogue.json` 完整 `lines` 数组中从 1 数的位置，别填 `idx`。只选非空、无可疑标记且避开禁区的对白或独白；填 `0` 取消该部分的绑定。摘要不符时忽略整份覆盖，非法或重复项会警告并忽略。机器重算保留人工文件。修改或删除覆盖后运行 `--from alignment`，让时间轴按生效的绑定更新。
+
+**效果边界。** 系统可跨原剪辑在同集寻找对白附近的画面，同步更换原声，保留配音、字幕、幕边界、原声留白和总时长。对白只能定位剧情，无法确认人物是否入镜；子句时间按字数估算。新片段避开 OP、ED、预告、手工禁区和留白原声。短于 `validate_script.min_clip_seconds` 的片段优先合并；合不成、与邻段冲突或同幕新增倒跳超过 `max_backtrack_seconds`（相邻源起点之差，默认 5 秒）时保留原剪辑。可从 CLI 汇总查看采用和回退数量。
+
+自动模式遇到预期的模型配置或提取错误会警告并使用原时间轴，下次再试。显式要求绑定时此类错误会以非零状态退出。缺少必要文件或集号不一致时，先修复输入。
 
 ### 查看素材与信号：`inspect`
 
@@ -920,13 +959,14 @@ uv run tenmin inspect akujo --episode 1
 | script | `03_script/E{NN}.script.json` | **是** |
 | docgen | `out/E{NN}.解说方案.md`、`out/E{NN}.narration.txt` | 否 |
 | voice | `04_voice/E{NN}/chunk_*.mp3`、`04_voice/E{NN}.voice.json` | Edge-TTS 逐句配音，记录每段真实时长 |
+| alignment（可选） | `04_voice/E{NN}.alignment.json` | 有候选且缓存未命中时调用，按解说字幕匹配同集对白 |
 | timeline | `05_timeline/E{NN}.timeline.json`、`05_timeline/E{NN}.ass` | 按真实配音时长重算画面时间轴，生成硬字幕 |
 | audio | `06_audio/E{NN}.mixed.m4a` | 旁白盖在原声之上，旁白期间原声压低 |
 | render | `07_render/E{NN}.mp4` | 一次编码完成切片、拼接、烧字幕、挂音轨 |
 | check（可选） | `08_check/E{NN}/results.json`、`report.html`、`frames/` | 否；本地 ONNX 图片评级，仅报告候选 |
 
 制作阶段通常按 mtime 跳过已是最新的产物；events 校验输入摘要和台词证据，script 也核对上次使用的事件；check 验证视频、模型、采样身份和缓存完整性。
-`--force` 强制重跑，单改检查阈值仅重建报告。
+`--force` 强制重跑；自动补算的 events 和 alignment 仍复用有效缓存。单改检查阈值仅重建报告。
 
 ## 测试
 
