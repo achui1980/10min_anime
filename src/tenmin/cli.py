@@ -315,7 +315,7 @@ def run(
         raise typer.Exit(code=2) from error
 
     provider = None
-    extract_events = "events" in stages and events_enabled(
+    extract_events = bool({"events", "script"} & set(stages)) and events_enabled(
         cfg, only=only_stages, from_stage=from_stage
     )
     if (extract_events or {"script", "translate"} & set(stages)) and (
@@ -341,6 +341,7 @@ def run(
                     provider,
                     from_stage=from_stage,
                     only=only_stages,
+                    **({"display_events": typer.echo} if extract_events else {}),
                     force=force,
                     tts_engine=tts_engine,
                     episode=episode,
@@ -680,6 +681,7 @@ def import_(
                     cfg,
                     plan,
                     provider,
+                    **({"display_events": typer.echo} if cfg.events.enabled else {}),
                     tts_engine=tts_engine,
                     reporter=reporter,
                     check_results=check_results,

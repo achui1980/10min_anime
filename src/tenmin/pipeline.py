@@ -8,6 +8,7 @@ import io
 import json
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -56,6 +57,8 @@ from tenmin.render.timeline import build_timeline, detect_voice_pauses, sentence
 from tenmin.render.tts import TTSEngine, synthesize_track
 from tenmin.render.video import render_video
 from tenmin.script import speakers
+from tenmin.script.event_cache import prepare_events
+from tenmin.script.events import EventError, format_events
 from tenmin.script.factual_models import PersistedReviewReport, ReviewRun
 from tenmin.script.llm import (
     LLMConfigurationError,
@@ -936,6 +939,88 @@ async def _with_speakers(
     return speakers.apply_labels(track, labels)
 
 
+@dataclass
+class _EpisodeInputs:
+    cfg: ProjectConfig
+    track: DialogueTrack
+    glossary: dict[str, str]
+    graph: GraphPreparation
+    warnings: list[str]
+    event_block: str = ''
+    event_digest: str | None = None
+
+
+def _consumption(paths: Paths, episode: int) -> Path:
+    return paths.root / '.config' / f'E{episode:02d}.script-events.sha256'
+
+
+def _events_match(paths: Paths, episode: int, digest: str | None) -> bool:
+    try:
+        previous = _consumption(paths, episode).read_bytes()
+    except FileNotFoundError:
+        return digest is None
+    return digest is not None and previous == digest.encode()
+
+
+def _event_track(paths: Paths, episode: int) -> DialogueTrack:
+    path = paths.dialogue(episode)
+    if not path.exists():
+        raise FileNotFoundError(f'E{episode:02d} 缺少对白轨产物 {path}，请先跑 --only ingest')
+    track = DialogueTrack.model_validate_json(path.read_bytes())
+    if track.episode != episode:
+        raise ValueError(f'{path} 对白轨集号不符：{track.episode}')
+    return track
+
+
+async def _episode_inputs(
+    cfg: ProjectConfig, track: DialogueTrack, graph: GraphPreparation, usage: list[UsageRecord],
+) -> _EpisodeInputs:
+    warnings: list[str] = []
+    glossary = effective_glossary(load_glossary(Paths(cfg.root).glossary), cfg.glossary)
+    script_cfg = _with_auto_aliases(cfg, graph, track, glossary, warnings)
+    track = await _with_speakers(cfg, graph, track, glossary, usage, warnings)
+    return _EpisodeInputs(script_cfg, track, glossary, graph, warnings)
+
+
+async def _prepare_episode_events(
+    cfg: ProjectConfig, provider: LLMProvider, track: DialogueTrack, graph: GraphPreparation,
+    *, force: bool, fallback: bool, display: Callable[[str], None] | None,
+) -> _EpisodeInputs:
+    paths = Paths(cfg.root)
+    episode = track.episode
+    path = paths.events(episode)
+    usage: list[UsageRecord] = []
+    try:
+        inputs = await _episode_inputs(cfg, track, graph, usage)
+        try:
+            result = await prepare_events(
+                path=path, track=inputs.track, glossary=inputs.glossary, aliases=inputs.cfg.aliases,
+                character_context=graph.context, provider=provider, llm=cfg.llm, usage=usage,
+                force=force,
+            )
+        except EventError as exc:
+            if not fallback:
+                raise
+            inputs.warnings.append(f'E{episode:02d} 事件提取失败，本次按原提示词写稿：{exc}')
+            inputs.event_digest = 'fallback'
+            return inputs
+    finally:
+        if usage:
+            write_usage(paths.events_usage(episode), episode, usage)
+
+    inputs.warnings.extend(result.warnings)
+    inputs.event_block = format_events(result.events, inputs.track)
+    payload = [event.model_dump(mode='json') for event in result.events]
+    inputs.event_digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    if display is not None:
+        status = '缓存命中' if result.cached else '缓存未命中'
+        rows = [f'E{episode:02d} 事件（{status}，{len(payload)} 项）：{path}']
+        rows.extend(f'{i}. {format_events([event], inputs.track)}'
+                    for i, event in enumerate(result.events, 1))
+        display('\n'.join(rows))
+    return inputs
+
+
 async def run_script(
     cfg: ProjectConfig,
     provider: LLMProvider,
@@ -944,23 +1029,26 @@ async def run_script(
     reporter: ProgressReporter | None = None,
     reviewer: LLMProvider | None = None,
     character_graph: GraphPreparation | None = None,
+    prepared: _EpisodeInputs | None = None,
 ) -> tuple[Script, list[str]]:
     paths = Paths(cfg.root)
-    tracks = _load_tracks(cfg)
-    reports = _load_reports(cfg)
-    track = next(t for t in tracks if t.episode == episode)
-    report = next(r for r in reports if r.episode == episode)
-    # 累积表叠手写表，手写的赢：手写表是纠错入口，机器译错了人得能盖掉它。两边都空时
-    # 结果是空字典，build_glossary_block 会印「（无术语表）」—— 现有的繁中片源走的就是
-    # 这条路（它们压根没有 zh/glossary.json）。
-    glossary = effective_glossary(load_glossary(paths.glossary), cfg.glossary)
     preparation_warnings: list[str] = []
-    # None alone means unprepared; explicit unbound/fallback must not try again.
-    if character_graph is None:
-        character_graph = await _prepare_script_graph(cfg, reporter, preparation_warnings)
     usage: list[UsageRecord] = []
+    track = None
+    if prepared is None:
+        track = (
+            _event_track(paths, episode) if cfg.events.enabled
+            else next(t for t in _load_tracks(cfg) if t.episode == episode)
+        )
+    report = next(r for r in _load_reports(cfg) if r.episode == episode)
+    if prepared is None:
+        if character_graph is None:
+            character_graph = await _prepare_script_graph(cfg, reporter, preparation_warnings)
+        if cfg.events.enabled:
+            prepared = await _prepare_episode_events(
+                cfg, provider, track, character_graph, force=False, fallback=True, display=None,
+            )
     review_runs: list[ReviewRun] = []
-    script_cfg = _with_auto_aliases(cfg, character_graph, track, glossary, preparation_warnings)
     owned_reviewer = None
     if cfg.llm.factual_review_enabled and cfg.llm.factual_reviewer is not None and reviewer is None:
         from tenmin.config import Settings
@@ -969,11 +1057,14 @@ async def run_script(
         reviewer = build_reviewer_provider(cfg.llm.factual_reviewer, Settings())
         owned_reviewer = reviewer
     try:
-        track = await _with_speakers(
-            cfg, character_graph, track, glossary, usage, preparation_warnings,
-        )
+        if prepared is None:
+            prepared = await _episode_inputs(cfg, track, character_graph, usage)
+        preparation_warnings.extend(prepared.warnings)
+        character_graph = prepared.graph
         script, warnings = await generate_script(
-            script_cfg, track, report, provider, reporter=reporter, glossary=glossary, usage=usage,
+            prepared.cfg, prepared.track, report, provider, reporter=reporter,
+            glossary=prepared.glossary, usage=usage,
+            **({'event_block': prepared.event_block} if prepared.event_block else {}),
             review_runs=review_runs,
             **({"reviewer": reviewer} if reviewer is not None else {}),
             **({"character_context": character_graph.context}
@@ -1076,6 +1167,11 @@ async def run_script(
             indent=2,
         ),
     )
+    # 独立提取不改变旧稿的消费记录。仅在正式稿及诊断文件全部写完后更新。
+    if prepared.event_digest is None:
+        _consumption(paths, episode).unlink(missing_ok=True)
+    else:
+        atomic.write_text_if_changed(_consumption(paths, episode), prepared.event_digest)
     return script, warnings
 
 
@@ -2135,7 +2231,7 @@ class _EpisodeLabelledReporter:
 
 
 async def _drain_script_tasks(
-    tasks: dict[int, asyncio.Task[tuple[Script, list[str]]] | None],
+    tasks: dict[int, asyncio.Task[tuple[Script | None, list[str]]] | None],
 ) -> None:
     """收摊：取消还在飞的 script task，并把每个 task 的结果/异常都取回来。
 
@@ -2196,6 +2292,7 @@ async def run_pipeline(
     check_results: dict[int, CheckOutcome] | None = None,
     check_errors: list[Exception] | None = None,
     reviewer: LLMProvider | None = None,
+    display_events: Callable[[str], None] | None = None,
 ) -> list[str]:
     """返回本次运行累积的 warnings。
 
@@ -2224,7 +2321,8 @@ async def run_pipeline(
 
     reporter = reporter or NullProgressReporter()
 
-    wanted = resolve_stages(from_stage=from_stage, only=only)
+    enabled = events_enabled(cfg, only=only, from_stage=from_stage)
+    wanted = resolve_stages(from_stage=from_stage, only=only, include_events=enabled)
     if not wanted:
         return []
     explicit_check = (
@@ -2389,13 +2487,41 @@ async def run_pipeline(
     # One immutable snapshot, after all media preflight and before any freshness check.
     # Empty batches (pre-filled episodes without sources) have nothing to generate.
     character_graph = None
-    if "script" in wanted and target_numbers:
+    if ("script" in wanted or (enabled and "events" in wanted)) and target_numbers:
         character_graph = await _prepare_script_graph(cfg, reporter, warnings)
 
     # --- script 阶段的有界预取 ---
     # 值为 None 表示「这一集的 script 已经最新，不用跑」（跟「还没决定」区分开，
     # 后者是 key 压根不在 dict 里）。
-    script_tasks: dict[int, asyncio.Task[tuple[Script, list[str]]] | None] = {}
+    script_tasks: dict[int, asyncio.Task[tuple[Script | None, list[str]]] | None] = {}
+
+    async def prepare(number: int) -> _EpisodeInputs:
+        if provider is None:
+            raise ValueError(f'E{number:02d} 事件提取需要 LLM provider')
+        return await _prepare_episode_events(
+            cfg, provider, _event_track(paths, number), character_graph,
+            force=force and 'events' in wanted,
+            fallback='script' in wanted, display=display_events,
+        )
+
+    def script_fresh(number: int, digest: str | None) -> bool:
+        return (
+            not force and _events_match(paths, number, digest)
+            and is_fresh('script', number, [paths.script(number)], _script_inputs(paths, number))
+        )
+
+    async def write_episode(number: int) -> tuple[Script | None, list[str]]:
+        prepared = None
+        if enabled:
+            prepared = await prepare(number)
+            if script_fresh(number, prepared.event_digest):
+                return None, prepared.warnings
+        return await run_script(
+            cfg, provider, episode=number, reporter=_EpisodeLabelledReporter(reporter, number),
+            character_graph=character_graph,
+            **({'prepared': prepared} if prepared is not None else {}),
+            **({'reviewer': reviewer} if reviewer is not None else {}),
+        )
 
     def _launch_scripts(through: int) -> None:
         """给 target_numbers 的前 through 集把 script task 起起来（已起过的跳过）。
@@ -2429,18 +2555,8 @@ async def run_pipeline(
         for number in target_numbers[:through]:
             if number in script_tasks:
                 continue
-            inputs = _script_inputs(paths, number)
-            if force or not is_fresh("script", number, [paths.script(number)], inputs):
-                script_tasks[number] = asyncio.create_task(
-                    run_script(
-                        cfg,
-                        provider,
-                        episode=number,
-                        reporter=_EpisodeLabelledReporter(reporter, number),
-                        character_graph=character_graph,
-                        **({"reviewer": reviewer} if reviewer is not None else {}),
-                    )
-                )
+            if enabled or not script_fresh(number, None):
+                script_tasks[number] = asyncio.create_task(write_episode(number))
             else:
                 script_tasks[number] = None
 
@@ -2480,6 +2596,12 @@ async def run_pipeline(
                     reporter.stage_done("translate")
                 else:
                     reporter.stage_skip("translate")
+
+            if enabled and 'events' in wanted and 'script' not in wanted:
+                reporter.stage_start('events')
+                prepared = await prepare(number)
+                warnings.extend(prepared.warnings)
+                reporter.stage_done('events')
 
             if "script" in wanted:
                 _launch_scripts(position + script_window)
