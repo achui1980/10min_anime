@@ -191,6 +191,7 @@ def build_user_prompt(
     with_example: bool = True,
     glossary: Mapping[str, str] | None = None,
     character_context: CharacterContext | None = None,
+    event_block: str = '',
 ) -> str:
     """拼首轮的 user prompt。
 
@@ -229,6 +230,25 @@ def build_user_prompt(
         dialogue_block=build_dialogue_block(track),
         screen_text_block=build_screen_text_block(track),
         character_context_block=build_character_context_block(character_context),
+        gap_guidance='判断间隙是否有叙事作用' if event_block else '优先考虑有叙事作用的间隙',
+        clip_guidance=(
+            '选 clip 时剧情价值优先，`gap` 仅辅助定位。按对白和叙事需要选镜头。'
+            if event_block else
+            '有与本节点剧情相关的 `gap` 区间时，优先考虑从中选 clip；'
+            '没有合适的间隙时，按对白和叙事需要选镜头，不必强凑。'
+        ),
+        gap_check=(
+            '确认镜头服务于剧情，`gap` 仅辅助定位'
+            if event_block else '优先选与剧情相关的 `gap`，没有合适的就不强凑'
+        ),
+        event_block=(
+            '## 剧情事件候选\n\n'
+            '高 hook 的事件可用于制造悬念，主线保留必要的铺垫与回收，不强制逐条入稿。'
+            '事件摘要不能充当新证据，须回到对白轨核实。`clip.anchor_lines` 填对白的 idx，'
+            '不要填事件编号或行位置。\n\n'
+            f'{event_block}\n\n'
+            if event_block else ''
+        ),
         example_block=build_example_section(with_example=with_example),
     )
 
@@ -337,6 +357,7 @@ async def generate_script(
     review_runs: list[ReviewRun] | None = None,
     reviewer: LLMProvider | None = None,
     character_context: CharacterContext | None = None,
+    event_block: str = '',
 ) -> tuple[Script, list[str]]:
     """生成一集的剧本：首稿、结构重试、预算返工，最后事实审稿与局部修复。
 
@@ -358,10 +379,11 @@ async def generate_script(
     reports = {report.episode: report}
     first_prompt = build_user_prompt(
         cfg, track, report, glossary=glossary, character_context=character_context,
+        event_block=event_block,
     )
     followup_base = build_user_prompt(
         cfg, track, report, with_example=False, glossary=glossary,
-        character_context=character_context,
+        character_context=character_context, event_block=event_block,
     )
     warnings: list[str] = []
 
