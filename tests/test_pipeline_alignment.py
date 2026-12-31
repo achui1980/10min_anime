@@ -11,6 +11,7 @@ from tenmin.config import ProjectConfig
 from tenmin.models import DialogueLine, DialogueTrack, VoiceChunk, VoiceTrack
 from tenmin.pipeline import CLI_STAGES, STAGES, Paths
 from tenmin.script import llm
+from tenmin.script.alignment import AlignmentError
 from tests.test_pipeline import render_script
 
 
@@ -80,7 +81,10 @@ def project(tmp_path, monkeypatch):
 
 
 def run(cfg, *only, force=False, start="ingest"):
-    return asyncio.run(p.run_pipeline(cfg, None, only=only or None, force=force, from_stage=start))
+    return asyncio.run(
+        p.run_pipeline(cfg, None, only=only or None, force=force, from_stage=start,
+                       cli_auto_alignment=True)
+    )
 
 
 def cli(cfg, *args):
@@ -89,6 +93,46 @@ def cli(cfg, *args):
 
 def source(paths):
     return json.loads(paths.timeline(2).read_bytes())["segments"][0]["source_start"]
+
+
+def test_shared_pipeline_requires_explicit_selection_but_cli_run_opts_in(project):
+    cfg, paths, model = project
+    cfg.alignment.enabled = True
+    (cfg.root / 'project.yaml').write_text(cfg.model_dump_json())
+    asyncio.run(p.run_pipeline(cfg, None, only=['voice', 'timeline']))
+    assert model.calls == 0 and not paths.alignment(2).exists()
+    assert source(paths) == 100
+    result = cli(cfg, '--only', 'timeline')
+    assert result.exit_code == 0, result.output
+    assert model.calls == 1 and source(paths) < 51
+    cfg.alignment.enabled = False
+    asyncio.run(p.run_pipeline(cfg, None, only=['alignment'], force=True))
+    assert model.calls == 2
+
+
+@pytest.mark.parametrize('explicit', [True, False])
+def test_invalid_provider_url(project, monkeypatch, explicit):
+    cfg, paths, model = project
+    cfg.alignment.enabled = True
+    cfg.llm.base_url = 'https://host:bad'
+    (cfg.root / 'project.yaml').write_text(cfg.model_dump_json())
+
+    async def malformed(*args):
+        httpx.URL(cfg.llm.base_url)
+
+    monkeypatch.setattr(model, 'complete', malformed)
+    if explicit:
+        with pytest.raises(AlignmentError) as exc:
+            asyncio.run(p.run_pipeline(cfg, None, only=['alignment']))
+        assert isinstance(exc.value.__cause__, httpx.InvalidURL)
+        result = cli(cfg, '--only', 'alignment')
+        assert result.exit_code == 1 and 'URL' in result.output
+        assert not paths.timeline(2).exists()
+    else:
+        result = cli(cfg, '--only', 'timeline')
+        assert result.exit_code == 0, result.output
+        assert 'URL' in result.output and source(paths) == 100
+    assert not paths.alignment(2).exists()
 
 
 def test_selection_and_config(project):

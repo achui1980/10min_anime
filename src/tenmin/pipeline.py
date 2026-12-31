@@ -2078,10 +2078,14 @@ async def _prepare_episode_alignment(
             provider_factory=lambda: llm.build_provider(cfg.llm, Settings()),
             force=force and explicit,
         )
-    except (AlignmentError, LLMError, httpx.HTTPError) as error:
+    except (AlignmentError, LLMError, httpx.HTTPError, httpx.InvalidURL) as error:
+        invalid_url = isinstance(error, httpx.InvalidURL)
+        message = '逐句绑定模型 URL 无效，请检查 llm.base_url' if invalid_url else str(error)
         if explicit:
+            if invalid_url:
+                raise AlignmentError(message) from error
             raise
-        warnings.append(f"E{episode:02d} 逐句绑定失败，使用原时间轴：{error}")
+        warnings.append(f"E{episode:02d} 逐句绑定失败，使用原时间轴：{message}")
         return _PreparedAlignment(script, voice, dialogue, evidence, cues, {}, 'fallback')
 
     warnings.extend(result.warnings)
@@ -2409,6 +2413,7 @@ async def run_pipeline(
     check_errors: list[Exception] | None = None,
     reviewer: LLMProvider | None = None,
     display_events: Callable[[str], None] | None = None,
+    cli_auto_alignment: bool = False,
 ) -> list[str]:
     """返回本次运行累积的 warnings。
 
@@ -2442,7 +2447,10 @@ async def run_pipeline(
     if not wanted:
         return []
     explicit_alignment = 'alignment' in only if only is not None else from_stage == 'alignment'
-    align = explicit_alignment or (cfg.alignment.enabled and 'timeline' in wanted)
+    # GUI 也调用本入口。只有 CLI run/import 主动授权按项目设置自动发起付费绑定。
+    align = explicit_alignment or (
+        cli_auto_alignment and cfg.alignment.enabled and 'timeline' in wanted
+    )
     explicit_check = (
         (only is not None and "check" in only)
         or (only is None and from_stage == "check")

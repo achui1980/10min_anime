@@ -1277,6 +1277,7 @@ def import_env(monkeypatch):
     episodes: list[object] = []
 
     async def fake_pipeline(cfg, provider, **kwargs):
+        assert kwargs.get('cli_auto_alignment') is True
         episodes.append(kwargs.get("episode"))
         return []
 
