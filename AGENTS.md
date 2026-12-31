@@ -4,15 +4,16 @@
 
 ## 项目是做什么的
 
-tenmin（10 分钟看番剧）：把番剧字幕（SRT）或生肉视频 + 视频，自动加工成"解说方案"文档 + 配音 + 烧字幕的成片。10 个阶段，制作阶段靠文件 mtime 决定要不要重跑，末尾可选 check 由检查服务验证缓存身份和完整性：
+tenmin（10 分钟看番剧）：把番剧字幕（SRT）或生肉视频 + 视频，自动加工成"解说方案"文档 + 配音 + 烧字幕的成片。CLI 共 11 个阶段，制作阶段通常靠文件 mtime 决定要不要重跑，末尾可选 check 由检查服务验证缓存身份和完整性：
 
 ```
-ingest → translate → signals → script → docgen → voice → timeline → audio → render → check
+ingest → translate → signals → events → script → docgen → voice → timeline → audio → render → check
 ```
 
 - `ingest`：解析 SRT，生成对白轨（`01_dialogue/`）。**对白轨从哪来是四岔**（`ingest/resolve.py`）：手传 SRT → 视频里的软字幕轨直抽（`E{NN}.embedded.srt`，每次重抽）→ 声明了硬字幕时画面 OCR（`E{NN}.ocr.srt`，按 mtime 复用；只在 `cfg.hardsub_enabled(episode)` 为真时走，跑不了就报错、**不回落到语音转写**）→ 语音转写（`E{NN}.asr.srt`，按 mtime 复用）。四条都归一成一个 SRT 路径，所以 `build_track` 的形态不变；`DialogueTrack.source` 记的是 `"srt"` / `"ocr"` / `"asr"`（`ocr` 跟 `srt` 一样过 OpenCC 繁转简，`asr` 不过）。
 - `translate`：按 `source` 分三路（判据是那个字段，不做语言检测）。`"srt"` 跳过，连 `zh/` 目录都不建；`"asr"` 把日语对白逐条译成简体中文（`zh/E{NN}.zh.json` + 交付物 `out/E{NN}.zh.srt`），并把新认出的专有名词并进项目级累积表 `zh/glossary.json`（会被 script 的 prompt 读）；`"ocr"` **不调 LLM、不碰 provider**，按 `translate/lines.py` 的 `passthrough_track`（筛选同 `select_translatable`，zh 取 ingest 已繁转简的原文）照样写那两份产物，不读不写累积表、不写 `zh/E{NN}.usage.json`。`pipeline.run_translate` 的 `provider` 因此标成 `LLMProvider | None`：srt/ocr 传 `None` 合法，asr 集拿到 `None` 在写任何文件之前抛中文 `ValueError`。但 `cli.run` 只要阶段里含 translate 就照旧构造 provider，所以全是 OCR 集的项目跑 `--only translate` 仍要 API key（刻意没改，YAGNI）。
 - `signals`：识别静音间隙、语速变化等"高能点"信号（`02_signals/`）。
+- `events`：CLI 可选，`events.enabled` 默认关。`CLI_STAGES` 含 events，`STAGES` 保留原 10 项。用原始 `only` / `from_stage` 判断显式启用；`--only events` 无需 signals，`--only script` 按开关补算，后者加 `--force` 仍复用有效事件。调分和重跑见 README「写稿前选事件」。
 - `script`：调用 LLM，把信号转成分幕解说稿（`03_script/`）。
 - `docgen`：把 script.json 渲染成人类可读的对照表 + 纯配音文本（`out/`）。
 - `voice`：调用 TTS（edge-tts），把配音文本合成语音（`04_voice/`）。
@@ -57,9 +58,9 @@ cat /path/to/zscaler_ca_bundle.pem >> .venv/lib/python3.14/site-packages/certifi
 
 ## 代码结构
 
-- `src/tenmin/config.py`：`ProjectConfig`（19 个字段）与它的 11 个子 config（`.locale` / `.llm` / `.ingest` / `.credits` / `.signals` / `.validate_script` / `.render` / `.asr` / `.ocr` / `.content_check` / `.speaker_labels`）、`EpisodeConfig`，`Settings`（`BaseSettings`，读 `.env`，`env_prefix="TENMIN_"`）。**全项目所有「经验阈值」的唯一权威来源**；分家的判据是「这部番想要什么」的创作旋钮进 config，「物理上不可能／数据坏了」的合法性边界留在各模块的模块级常量里。各阶段模块只保留 `DEFAULT_XXX.field` 的模块级别名。改了子 config 的个数就来改这句数字（判据是 `ProjectConfig.model_fields` 里注解是 `BaseModel` 子类的那些）。
+- `src/tenmin/config.py`：`ProjectConfig`（20 个字段）与它的 12 个子 config（`.locale` / `.llm` / `.ingest` / `.credits` / `.signals` / `.validate_script` / `.render` / `.asr` / `.ocr` / `.content_check` / `.speaker_labels` / `.events`）、`EpisodeConfig`，`Settings`（`BaseSettings`，读 `.env`，`env_prefix="TENMIN_"`）。**全项目所有「经验阈值」的唯一权威来源**；分家的判据是「这部番想要什么」的创作旋钮进 config，「物理上不可能／数据坏了」的合法性边界留在各模块的模块级常量里。各阶段模块只保留 `DEFAULT_XXX.field` 的模块级别名。改了子 config 的个数就来改这句数字（判据是 `ProjectConfig.model_fields` 里注解是 `BaseModel` 子类的那些）。
 
-  这 13 个配置模型（项目、11 个子配置、集配置）继承 `StrictModel`（`extra="forbid"`）；`Settings` 除外，因为 `.env` 可含别的程序的变量。`load_project` 用 `_UniqueKeyLoader`（PyYAML SafeLoader + 同层重复键检查）；YAML 语法/重复键或 pydantic 校验失败都包装为 `ProjectConfigError(ValueError)`，点名文件和完整字段路径（如 `render.font_sise`、`episodes[0].op_rang`），未知字段给拼写建议。`EpisodeConfig` 可预填仅有集号/OP/ED、没有 srt/video 的条目；运行时按 `has_source` 判：批处理跳过并警告，单集运行要求 `--video`，inspect 标「未登记视频」；登记时合并同一条并保留 OP/ED。
+  这 14 个配置模型（项目、12 个子配置、集配置）继承 `StrictModel`（`extra="forbid"`）；`Settings` 除外，因为 `.env` 可含别的程序的变量。`load_project` 用 `_UniqueKeyLoader`（PyYAML SafeLoader + 同层重复键检查）；YAML 语法/重复键或 pydantic 校验失败都包装为 `ProjectConfigError(ValueError)`，点名文件和完整字段路径（如 `render.font_sise`、`episodes[0].op_rang`），未知字段给拼写建议。`EpisodeConfig` 可预填仅有集号/OP/ED、没有 srt/video 的条目；运行时按 `has_source` 判：批处理跳过并警告，单集运行要求 `--video`，inspect 标「未登记视频」；登记时合并同一条并保留 OP/ED。
 
   `AsrConfig` 只有 2 个字段（`model` / `language`），但有一条**不在代码里的操作约束**：`E{NN}.asr.srt` 的新鲜度只比源视频 mtime、**刻意不看 `AsrConfig`**，所以换了 `asr.model` 必须自己删那份 SRT。理由是它是一份人能手改的产物，按指纹失效会把手改静默冲掉。
 
@@ -133,6 +134,7 @@ cat /path/to/zscaler_ca_bundle.pem >> .venv/lib/python3.14/site-packages/certifi
   5. `probe_duration` 是阻塞 subprocess，一律走 `asyncio.to_thread`。
   6. **并发合成**（`synthesize_track`，`render.tts_concurrency` 默认 4）：**固定 N 个 worker 抢一个共享游标**，刻意不是「每个 chunk 一个 task + Semaphore 限流」—— 后者在 concurrency=1 下也会把 N 个 task 全建出来，首个 chunk 失败时它们已经排在同一轮事件循环里、照样各发一次请求。四条不变量都有测试锁住：结果顺序 = 计划顺序（写预分配槽位，绝不 append，因为 `VoiceTrack.chunks` 的顺序决定 audio.py 的 adelay 偏移与字幕顺序）；同文本只合成一次（`digest_locks` 按内容哈希串起来，顺带关掉 `known_durations` 的竞态）；失败之后不再发新活；concurrency=1 与串行逐字节等价。TaskGroup 的 ExceptionGroup 必须解包成叶子异常（`_first_leaf`），否则 `cli.PIPELINE_ERRORS` 认不出 `TTSError`。默认值 4 的标定数据见 `config.RenderConfig.tts_concurrency` 的注释。
 
+- `src/tenmin/script/events.py`：各项目共用提取提示词。`ids` / `key` 用完整 `DialogueTrack.lines` 的 1-based 位置，过滤后保留原坐标；`key in ids`。`format_events` 转回可能重复的 `idx` 供 `clip.anchor_lines` 使用。事件只辅助选材，事实仍查对白。`event_cache.py` 校验 `02_signals/E{NN}.events.json`，再按 ID 应用同目录 `.events.overrides.json` 的 `score` / `hook`，保留机器原分。先准备有效事件再判 script 新鲜度；`.config/E{NN}.script-events.sha256` 记录写稿消费状态，单跑 events 不更新它。
 - `src/tenmin/script/speakers.py`：`speaker_labels.enabled`（默认关，`model` 默认 `DeepSeek-Flash`，走 `llm` 的 provider）时，`run_script` 在写稿前按 120 行一批给对白标说话人，名单取自人物图谱（无图谱则跳过）；漏标的 id 补问一次，低置信与名单外丢弃。结果缓存 `01_dialogue/E{NN}.speakers.json`，对白没变就复用（人工改 `speaker` 生效，且进 script 新鲜度；换模型须删该文件），提示词里标成「姓名（推测）」，不写回对白轨。失败只警告，照原样写稿。关闭时不进 script 配置切片。
 - `src/tenmin/script/single.py`：单集 LLM 调用编排（`generate_script()`），拼 prompt（模板 + few-shot 示例 + schema + 对白/信号数据）。轮次结构：首稿 → 最多 `llm.validation_retries` 次语义校验重试 → 最多 `llm.budget_rewrite_rounds` 轮时长返工。**返工轮跟首轮的 prompt 不一样**：摘掉 few-shot 范例（模型已经证明它会这个格式，而范例自己带着「不要学它的内容」的警告），但**必须**重发对白轨与高能点清单（占整份 prompt 的 84%，而重试要修的语义错只能对着对白原文才判得出来），另外把上一版的 `LLMScript` JSON 交回去让它做局部编辑 —— 不交回去的话 `budget.rewrite_instruction` 里那句「不要改动 clip 时间戳」是模型物理上做不到的要求。
 - `src/tenmin/script/prompts/single_episode.md` 的**段落顺序是按 prefix 缓存实测标定的，别凭直觉重排**。顺序：完全静态的「素材格式说明 / 交付要求 / 输出格式」→ 本集素材（本期素材 / 术语表 / 高能点清单 / 对白轨）→ few-shot 范例 → 输出前自检。关键点是**范例必须留在全部素材之后**：返工轮除了摘掉范例什么都没动，所以范例排最后时返工轮的 prompt 就是首轮的一个**严格前缀**（实测 saijo 31.7k 字符可缓存）。「把静态段连范例一起前置」这个看起来更对的做法实测是 4 倍回退（一次 10 集批处理的可缓存字符占比 42.9% → 9.9%）：真正被反复发的前缀是「同集首轮↔返工轮共享的整份素材」，不是「跨集共享的那 2.5k 静态段」，而后者在默认模型（`gemini-3.6-flash`，implicit caching 门槛 4096 token）上大概率还够不到门槛。摘除范例的机制是「整节都注进 `{{example_block}}`」，不是字符串切割 —— 空值必须**逐字节**不留痕，多两个空行就足以让分叉点之后的缓存全部失效。

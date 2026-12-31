@@ -247,9 +247,44 @@ uv run --extra content-check tenmin run saijo --episode 2 --only check
 | `--only <阶段列表>` | 只运行指定阶段；可重复传或用逗号分隔，优先于 `--from` |
 | `--force` | 忽略制作阶段新鲜度与检查缓存，强制重跑 |
 
-阶段顺序：`ingest → translate → signals → script → docgen → voice → timeline → audio → render → check`。
+CLI 阶段顺序：`ingest → translate → signals → events → script → docgen → voice → timeline → audio → render → check`。`events` 默认关闭。
 自动 `check` 默认关闭；显式 `--only check` / `--from check` 会检查已有成片，
 `--only render` 只渲染。更多配置见[最终成片内容检查](#最终成片内容检查可选本地推理)。
+
+### 写稿前选事件：`events`（仅 CLI）
+
+想先看本集有哪些转折、线索或情感高潮，可以单独提取候选事件。需要已有对白轨（缺少时先跑 `--only ingest`），无需 signals 或旧稿。提取复用主 `llm`，缓存未命中时通常每集多一次模型调用。
+
+```bash
+uv run tenmin run saijo --episode 2 --only events
+```
+
+终端列出缓存状态、事件 ID、评分、关键时间和台词。机器清单在 `work/saijo/02_signals/E02.events.json`，调用用量记在同目录的 `E02.events.usage.json`。核对 `evidence` 时，`ids` 和 `key` 使用完整对白轨从 1 开始的位置，`key` 必须在 `ids` 中；原字幕编号 `idx` 可能重复。摘要只供选材，尤其要核对说话人和画面动作，即使没有标「存疑」也可能归错人。
+
+想让普通 `run`、`import` 和单跑 `script` 自动提取或复用事件，在 `project.yaml` 中设置：
+
+```yaml
+events:
+  enabled: true
+```
+
+调分时，在 `02_signals/E02.events.overrides.json` 新建或修改下面的映射，把示例键换成终端显示的完整事件 ID。`score` 控制剧情优先级（降序），`hook` 表示悬念吸引力，均为 0–10 分，可只填一项。降分不保证删掉该事件。未知 ID 和非法值会告警忽略。
+
+```json
+{"<事件ID>": {"score": 9, "hook": 8}}
+```
+
+```bash
+# 再看生效排名；已开启 events 且已有 signals 时，按调整后的清单写稿
+uv run tenmin run saijo --episode 2 --only events
+uv run tenmin run saijo --episode 2 --only script
+
+# 强制重新提取，保留人工文件；只想重写稿件则复用有效事件
+uv run tenmin run saijo --episode 2 --only events --force
+uv run tenmin run saijo --episode 2 --only script --force
+```
+
+开关关闭时，`--only events` 只查看或生成清单，后续单跑 `script` 不会使用它。要临时用于写稿，传 `--only events,script`，或用 `--from events` 一直跑到末尾（均需已有 signals）。有效分值变化会触发重新写稿，删除覆盖项可恢复机器评分。模型提取失败时，单独提取以非零状态退出；含写稿的流程会警告并按原提示词继续，下次再试。
 
 ### 查看素材与信号：`inspect`
 
@@ -435,7 +470,7 @@ uv run tenmin run akujo2 --from audio --force
 uv sync --extra content-check
 ```
 
-在 `project.yaml` 中开启后，10 阶段管线的最后一步是 `render → check`，逐集检查最终成片：
+在 `project.yaml` 中开启后，管线的最后一步是 `render → check`，逐集检查最终成片：
 
 ```yaml
 content_check:
@@ -879,6 +914,7 @@ uv run tenmin inspect akujo --episode 1
 | ingest | `01_dialogue/E{NN}.dialogue.json` | 否（可能先跑一次画面 OCR 或语音转写，见上文四岔） |
 | translate | `zh/E{NN}.zh.json`、`out/E{NN}.zh.srt`、`zh/glossary.json` | 只对 `source == "asr"` 的集调 LLM；`ocr` 的集直通交付，不调 |
 | signals | `02_signals/E{NN}.signals.json` | 否 |
+| events（可选） | `02_signals/E{NN}.events.json` | 是，缓存有效时复用 |
 | script | `03_script/E{NN}.script.json` | **是** |
 | docgen | `out/E{NN}.解说方案.md`、`out/E{NN}.narration.txt` | 否 |
 | voice | `04_voice/E{NN}/chunk_*.mp3`、`04_voice/E{NN}.voice.json` | Edge-TTS 逐句配音，记录每段真实时长 |
@@ -887,7 +923,7 @@ uv run tenmin inspect akujo --episode 1
 | render | `07_render/E{NN}.mp4` | 一次编码完成切片、拼接、烧字幕、挂音轨 |
 | check（可选） | `08_check/E{NN}/results.json`、`report.html`、`frames/` | 否；本地 ONNX 图片评级，仅报告候选 |
 
-制作阶段按 mtime 跳过已是最新的产物；check 验证视频、模型、采样身份和缓存完整性。
+制作阶段通常按 mtime 跳过已是最新的产物；events 校验输入摘要和台词证据，script 也核对上次使用的事件；check 验证视频、模型、采样身份和缓存完整性。
 `--force` 强制重跑，单改检查阈值仅重建报告。
 
 ## 测试
