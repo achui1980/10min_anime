@@ -16,6 +16,7 @@ from tenmin.config import ProviderConfig
 RoundKind = Literal[
     "draft", "validation_retry", "budget_rewrite", "translate", "translate_repair",
     "factual_review", "factual_repair", "factual_recheck", "character_graph",
+    "speakers",
 ]
 
 

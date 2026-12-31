@@ -701,6 +701,13 @@ class OcrConfig(StrictModel):
     asr_assist: bool = False
 
 
+class SpeakerLabelConfig(StrictModel):
+    """写稿前让模型推测每句对白的说话人。沿用 llm 的 provider，只换模型。"""
+
+    enabled: bool = False
+    model: str = "DeepSeek-Flash"
+
+
 class ContentCheckConfig(StrictModel):
     """最终成片的采样间隔与候选评级阈值。"""
 
@@ -731,6 +738,7 @@ class ProjectConfig(StrictModel):
     asr: AsrConfig = Field(default_factory=AsrConfig)
     ocr: OcrConfig = Field(default_factory=OcrConfig)
     content_check: ContentCheckConfig = Field(default_factory=ContentCheckConfig)
+    speaker_labels: SpeakerLabelConfig = Field(default_factory=SpeakerLabelConfig)
 
     _root: Path = PrivateAttr(default=Path("."))
 

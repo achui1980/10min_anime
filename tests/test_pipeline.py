@@ -294,6 +294,7 @@ FROZEN_LAYOUT = {
     "script": "03_script/E02.script.json",
     "script_review": "03_script/E02.review.json",
     "script_review_drafts": "03_script/E02.review-drafts.json",
+    "speakers": "01_dialogue/E02.speakers.json",
     "script_raw": "03_script/E02.raw.txt",
     "script_rejected": "03_script/E02.rejected.json",
     "script_warnings": "03_script/E02.warnings.json",

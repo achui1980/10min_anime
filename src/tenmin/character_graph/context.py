@@ -41,8 +41,7 @@ def project_context(
                 text = f"{names[fact.character_id]}：{label}={fact.value}"
             else:
                 text = f"{names[fact.subject_id]} {fact.predicate} {names[fact.object_id]}"
-            evidence = "；".join(f"来源 {c.source_id}「{c.quote}」" for c in fact.citations)
-            lines.append(f"[{fact.fact_id}] {text}；{evidence}")
+            lines.append(f"[{fact.fact_id}] {text}")
         block = "\n".join(lines)
     result = CharacterContext(subject_id=subject_id, graph_sha256="",
                               facts=facts, prompt_block=block)

@@ -15,11 +15,20 @@ from tenmin.character_graph.cache import (
     write_context_identity,
 )
 from tenmin.character_graph.context import project_context
-from tenmin.character_graph.models import GraphProposal, validate_graph
+from tenmin.character_graph.models import validate_graph
+from tenmin.character_graph.normalize import RoleProposal
 from tenmin.config import LLMConfig, ProjectConfig, ReviewerConfig
 from tenmin.script.llm import LLMConfigurationError, LLMSchemaError, LLMTransportError, LLMUsage
 
 from .character_graph_fakes import sample_sources, sister_proposal
+
+
+def one_shot():
+    return LLMConfig(max_attempts=1, transport_max_attempts=1)
+
+
+def no_roles():
+    return RoleProposal()
 
 
 async def test_concurrent_contract_failure_keeps_request_stage_and_attempt(tmp_path, monkeypatch):
@@ -72,14 +81,8 @@ async def test_provider_factory_failure_does_not_inherit_http_attempt(tmp_path, 
 
     monkeypatch.setattr(service, "_make_provider", fail)
     result = await service.prepare_character_graph(cfg)
-    assert result.status == "fallback" and client.is_closed
+    assert result.status == "ready" and client.is_closed
     assert "stage=normalize attempt=0/2" in result.diagnostics[-1]
-
-
-def bad_quote():
-    data = sister_proposal().model_dump(mode="json")
-    data["facts"][0]["citations"][0]["quote"] = "无此引文"
-    return GraphProposal.model_validate(data)
 
 
 class FakeProvider:
@@ -107,7 +110,7 @@ def configured_service(tmp_path, monkeypatch):
         cfg = ProjectConfig(show="test", slug="test", animeko_subject=554779,
                             llm=LLMConfig(factual_review_enabled=False,
                                           factual_reviewer=reviewer)).bind_root(tmp_path)
-        provider = FakeProvider(proposals or [sister_proposal()])
+        provider = FakeProvider(proposals or [no_roles()])
         selections, fetches, clients = [], [], []
 
         def make_provider(config, *, reviewer):
@@ -140,33 +143,6 @@ def configured_service(tmp_path, monkeypatch):
             usage_path=tmp_path / "meta/character-graph-554779.usage.json",
         )
     return configure
-
-
-async def test_second_contract_failure_falls_back_and_keeps_usage(configured_service, caplog):
-    run = configured_service([bad_quote(), bad_quote()])
-    result = await run.prepare()
-    assert result.status == "fallback" and result.context is None
-    assert len(run.provider.calls) == 2
-    assert not run.success_cache.exists()
-    assert "本次未使用人物图谱，已回退原流程" in caplog.text
-    calls = json.loads(run.usage_path.read_text())["calls"]
-    assert [c["prompt_tokens"] for c in calls] == [10, 20]
-    assert all(c["ok"] and c["round"] == "character_graph" for c in calls)
-    assert len(result.diagnostics) == 2
-
-
-async def test_second_attempt_repairs_with_sources_and_finite_feedback(configured_service):
-    run = configured_service([bad_quote(), sister_proposal()])
-    result = await run.prepare()
-    assert result.status == "ready"
-    assert len(run.provider.calls) == 2
-    assert all(c[2] is GraphProposal for c in run.provider.calls)
-    assert "quote_mismatch" in run.provider.calls[1][1]
-    assert "无此引文" not in run.provider.calls[1][1]
-    assert "梅の姉。" in run.provider.calls[1][1]
-    assert "剧透内容" not in run.provider.calls[1][1]
-    assert run.success_cache.is_file()
-    assert run.provider.closed and run.clients[0].closed
 
 
 async def test_unbound_has_no_factories_network_or_files(configured_service, tmp_path):
@@ -217,7 +193,7 @@ async def test_cache_hit_reprojects_current_glossary_without_clients(configured_
 
 @pytest.mark.parametrize("damage", ["missing", "tampered", "graph_digest"])
 async def test_context_commitment_corruption_rejects_success_cache(configured_service, damage):
-    run = configured_service([sister_proposal(), sister_proposal()])
+    run = configured_service([no_roles(), no_roles()])
     first = await run.prepare()
     payload = json.loads(run.success_cache.read_text())
     if damage == "missing":
@@ -237,7 +213,10 @@ async def test_context_commitment_corruption_rejects_success_cache(configured_se
 async def test_expected_fallback_unknown_and_cancel_propagate_and_close(configured_service, error):
     run = configured_service([error, error])
     if isinstance(error, LLMTransportError):
-        assert (await run.prepare()).status == "fallback"
+        result = await run.prepare()
+        assert result.status == "ready" and result.context.facts
+        assert "身份（role）未提取" in result.diagnostics[-1]
+        assert not run.success_cache.exists()
         assert len(run.provider.calls) == 2
     else:
         with pytest.raises(type(error)):
@@ -255,7 +234,7 @@ async def test_injected_shared_resources_are_not_closed(configured_service):
 async def test_identity_change_rebuilds_but_compatible_sources_reused(
     configured_service, monkeypatch, change,
 ):
-    run = configured_service([sister_proposal(), sister_proposal()])
+    run = configured_service([no_roles(), no_roles()])
     first = await run.prepare()
     if change == "model":
         run.cfg.llm.model = "new-model"
@@ -298,7 +277,7 @@ async def test_operational_configuration_does_not_invalidate_success(configured_
 @pytest.mark.parametrize("damage", ["json", "source_digest", "graph_digest", "quote",
                                     "backfilled_source", "coverage", "node"])
 async def test_corrupted_success_never_trusts_verified_labels(configured_service, damage):
-    run = configured_service([sister_proposal(), sister_proposal()])
+    run = configured_service([no_roles(), no_roles()])
     await run.prepare()
     payload = json.loads(run.success_cache.read_text())
     if damage == "json":
@@ -327,7 +306,7 @@ async def test_corrupted_success_never_trusts_verified_labels(configured_service
 
 @pytest.mark.parametrize("damage", ["complete", "schema", "subject", "digest", "inventory"])
 async def test_incomplete_or_incompatible_sources_refetched(configured_service, damage):
-    run = configured_service([sister_proposal(), sister_proposal()])
+    run = configured_service([no_roles(), no_roles()])
     await run.prepare()
     run.success_cache.unlink()
     path = run.success_cache.with_suffix(".sources.json")
@@ -349,11 +328,11 @@ async def test_incomplete_or_incompatible_sources_refetched(configured_service, 
 
 
 async def test_failed_refresh_does_not_overwrite_old_success(configured_service):
-    run = configured_service([sister_proposal(), bad_quote(), bad_quote()])
+    run = configured_service([no_roles(), LLMTransportError("x"), LLMTransportError("x")])
     await run.prepare()
     before = run.success_cache.read_bytes()
     run.cfg.llm.model = "replacement"
-    assert (await run.prepare()).status == "fallback"
+    assert (await run.prepare()).status == "ready"
     assert run.success_cache.read_bytes() == before
 
 
@@ -361,7 +340,7 @@ async def test_missing_usage_is_null_not_zero(configured_service, monkeypatch):
     run = configured_service()
 
     async def complete(*args):
-        return sister_proposal()
+        return no_roles()
     monkeypatch.setattr(run.provider, "complete", complete)
     await run.prepare()
     call = json.loads(run.usage_path.read_text())["calls"][0]
@@ -374,7 +353,7 @@ async def test_missing_usage_is_null_not_zero(configured_service, monkeypatch):
                                   LLMConfigurationError("missing key")])
 async def test_model_errors_remain_bounded_and_failed_usage_saved(configured_service, error):
     run = configured_service([error, error])
-    assert (await run.prepare()).status == "fallback"
+    assert (await run.prepare()).status == "ready"
     calls = json.loads(run.usage_path.read_text())["calls"]
     assert len(calls) == 2 and not any(c["ok"] for c in calls)
     assert "unsafe model output" not in run.usage_path.with_suffix(".json").read_text()
@@ -432,14 +411,18 @@ def test_context_identity_mtime_transitions_and_tombstone(tmp_path):
     }
 
 
-async def test_service_owns_identity_for_ready_fallback_unbound(configured_service):
-    run = configured_service([sister_proposal(), bad_quote(), bad_quote()])
+async def test_service_owns_identity_for_ready_fallback_unbound(configured_service, monkeypatch):
+    run = configured_service()
     first = await run.prepare()
     assert first.identity_write.first_created
     path = first.identity_write.path
     payload = json.loads(path.read_text())
     assert payload["context_sha256"] == first.context.graph_sha256
     assert payload["status"] == "ready" and path.stat().st_mtime_ns == 0
+    async def fetch(*args, **kwargs):
+        raise service.GraphFetchError("list", 1, 2)
+    monkeypatch.setattr(service, "fetch_sources", fetch)
+    path.parent.parent.joinpath("meta/character-graph-554779.sources.json").unlink()
     run.cfg.llm.model = "new"
     assert (await run.prepare()).status == "fallback"
     assert json.loads(path.read_text())["context_sha256"] is None
@@ -612,7 +595,7 @@ async def test_production_factory_does_not_stack_real_provider_requests(
     factory_name = "build_reviewer_provider" if reviewer else "build_provider"
     monkeypatch.setattr(service, factory_name, factory)
     result = await service.prepare_character_graph(cfg)
-    assert result.status == "fallback"
+    assert result.status == "ready"
     assert len(requests) == 2 and len(providers) == 1
     assert configs[0].max_attempts == configs[0].transport_max_attempts == 1
     assert providers[0]._client is None  # Real aclose released its owned transport.
@@ -634,16 +617,6 @@ async def test_sidecars_are_published_before_success_cache(configured_service, m
     ]
 
 
-async def test_normalize_rejects_non_one_shot_config_without_model_call():
-    from tenmin.character_graph.normalize import normalize_graph
-
-    provider = FakeProvider([sister_proposal()])
-    with pytest.raises(ValueError, match="single-attempt"):
-        await normalize_graph(sample_sources(), provider=provider,
-                              model_config=LLMConfig(), usage=[])
-    assert not provider.calls
-
-
 async def test_factory_configuration_failure_closes_http_and_saves_empty_usage(
     configured_service, monkeypatch, caplog,
 ):
@@ -652,10 +625,10 @@ async def test_factory_configuration_failure_closes_http_and_saves_empty_usage(
     def factory(*args, **kwargs):
         raise LLMConfigurationError("missing key")
     monkeypatch.setattr(service, "_make_provider", factory)
-    assert (await run.prepare()).status == "fallback"
+    assert (await run.prepare()).status == "ready"
     assert run.clients[0].closed and not run.provider.calls
     assert json.loads(run.usage_path.read_text())["calls"] == []
-    assert "本次未使用人物图谱，已回退原流程" in caplog.text
+    assert "身份（role）未提取" in caplog.text
 
 
 async def test_missing_base_url_is_expected_configuration_fallback(
@@ -666,7 +639,7 @@ async def test_missing_base_url_is_expected_configuration_fallback(
     monkeypatch.setattr(service, "fetch_sources", fetch)
     cfg = ProjectConfig(show="test", slug="test", animeko_subject=554779,
                         llm=LLMConfig(provider="openai_compatible")).bind_root(tmp_path)
-    assert (await service.prepare_character_graph(cfg)).status == "fallback"
+    assert (await service.prepare_character_graph(cfg)).status == "ready"
 
 
 async def test_cache_hit_preserves_success_and_identity_nanosecond_mtime(configured_service):
@@ -690,9 +663,3 @@ async def test_first_creation_force_notice_reaches_callback_once(configured_serv
     assert "--force" in caplog.text
 
 
-async def test_normalize_attempts_are_logged_without_callback(configured_service, caplog):
-    run = configured_service([bad_quote(), sister_proposal()])
-    with caplog.at_level("INFO"):
-        assert (await run.prepare()).status == "ready"
-    assert "stage=normalize attempt=1/2 code=quote_mismatch" in caplog.text
-    assert "stage=normalize attempt=2/2" in caplog.text

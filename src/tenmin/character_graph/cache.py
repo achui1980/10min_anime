@@ -27,7 +27,7 @@ from .models import (
 )
 
 SCHEMA_VERSION = 2
-RULES_VERSION = 3
+RULES_VERSION = 4
 
 
 def digest(value):

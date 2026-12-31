@@ -15,13 +15,21 @@ from tenmin.character_graph.cache import (
     ContextIdentityWrite,
     write_context_identity,
 )
-from tenmin.character_graph.models import GraphProposal
+from tenmin.character_graph.context import project_context
+from tenmin.character_graph.models import (
+    Citation,
+    FactProposal,
+    GraphProposal,
+    SourceBundle,
+    validate_graph,
+)
+from tenmin.character_graph.normalize import RoleProposal
 from tenmin.character_graph.service import GraphPreparation
 from tenmin.config import EpisodeConfig, ProjectConfig, ReviewerConfig
 from tenmin.models import LLMScript
 from tenmin.script.factual_models import GraphReviewResponse, PersistedReviewReport, ReviewResponse
 from tenmin.script.llm import LLMTransportError
-from tests.character_graph_fakes import sample_context, sample_sources, sister_proposal
+from tests.character_graph_fakes import sample_context, sample_sources, source
 from tests.fakes import FakeProvider, FakeReporter
 from tests.test_pipeline_factual_review import add_materials, draft
 
@@ -102,7 +110,7 @@ async def test_batch_prepares_graph_once_and_shares_snapshot(project, monkeypatc
     assert all(r.schema_version == 4 for r in results)
     assert provider.peak == min(2, concurrency)
     assert {c["schema"] for c in provider.calls} == {LLMScript, GraphReviewResponse}
-    assert all("梅の姉。" in c["user"] for c in provider.calls)
+    assert all("older_sister_of" in c["user"] for c in provider.calls)
 
 
 async def test_direct_script_prepares_without_ingest_even_when_review_disabled(
@@ -162,13 +170,13 @@ async def test_media_preflight_failure_precedes_paid_graph_preparation(project, 
 
 class GraphProvider(FakeProvider):
     def __init__(self, error=None):
-        super().__init__([sister_proposal().model_dump(mode="json") for _ in range(4)])
+        super().__init__([{"roles": []} for _ in range(4)])
         self.error = error
         self.attempts = 0
         self.closed = False
 
     async def complete(self, system, user, schema=None):
-        assert schema is GraphProposal
+        assert schema is RoleProposal
         self.attempts += 1
         if self.error:
             raise self.error
@@ -274,18 +282,14 @@ async def test_unbinding_invalidates_once_and_never_creates_clients(project, mon
     assert len(factories) == len(fetches) == len(clients) == graph.attempts == 1
 
 
-@pytest.mark.parametrize("stage", ["fetch", "model"])
-async def test_two_failures_fall_back_once_and_still_deliver(project, monkeypatch, stage):
-    graph, factories, fetches, clients = offline_service(
-        monkeypatch, error=LLMTransportError("offline"), fetch_error=stage == "fetch",
-    )
+async def test_two_failures_fall_back_once_and_still_deliver(project, monkeypatch):
+    graph, factories, fetches, clients = offline_service(monkeypatch, fetch_error=True)
     provider = ScriptProvider()
     reporter = FakeReporter()
     warnings = await pipeline.run_pipeline(
         project, provider, only=["script", "docgen"], reporter=reporter,
     )
-    assert (len(fetches), graph.attempts) == ((2, 0) if stage == "fetch" else (1, 2))
-    assert len(factories) == (0 if stage == "fetch" else 1)
+    assert (len(fetches), graph.attempts, len(factories)) == (2, 0, 0)
     assert clients[0].is_closed
     assert all(pipeline.Paths(project.root).narration(n).is_file() for n in (1, 2))
     assert all(c["schema"] in (LLMScript, ReviewResponse) for c in provider.calls)
@@ -414,10 +418,16 @@ async def test_new_binding_or_rules_invalidates_all_episodes_once(project, monke
 async def test_ready_fallback_ready_switches_invalidate_but_repeated_failure_does_not(
     project, monkeypatch,
 ):
-    graph, _, _, _ = offline_service(monkeypatch)
+    offline_service(monkeypatch)
+    working_fetch = service.fetch_sources
     await run_script_only_batch(project)
-    (project.root / "meta/character-graph-554779.json").unlink()
-    graph.error = LLMTransportError("offline")
+    for name in ("character-graph-554779.json", "character-graph-554779.sources.json"):
+        (project.root / "meta" / name).unlink()
+
+    async def broken(*args, **kwargs):
+        raise service.GraphFetchError("list", 1, 2)
+
+    monkeypatch.setattr(service, "fetch_sources", broken)
     provider = ScriptProvider()
     reports = await run_script_only_batch(project, provider)
     assert len(provider.calls) == 4 and all(r.schema_version == 2 for r in reports)
@@ -427,11 +437,10 @@ async def test_ready_fallback_ready_switches_invalidate_but_repeated_failure_doe
     provider = ScriptProvider()
     await run_script_only_batch(project, provider)
     assert provider.calls == [] and identity.stat().st_mtime_ns == stamp
-    graph.error = None
+    monkeypatch.setattr(service, "fetch_sources", working_fetch)
     provider = ScriptProvider()
     reports = await run_script_only_batch(project, provider)
     assert len(provider.calls) == 4 and all(r.schema_version == 4 for r in reports)
-    assert graph.attempts == 6  # success + two bounded failures + success
 
 
 async def test_force_uses_graph_cache_without_refreshing_sources(project, monkeypatch):
@@ -443,15 +452,18 @@ async def test_force_uses_graph_cache_without_refreshing_sources(project, monkey
     assert graph.attempts == len(factories) == len(fetches) == 1
 
 
-async def test_direct_script_reports_fallback_without_duplicate_service_attempts(
+async def test_direct_script_reports_missing_roles_without_duplicate_service_attempts(
     project, monkeypatch,
 ):
     graph, factories, _, clients = offline_service(monkeypatch, error=LLMTransportError("offline"))
     _, warnings = await pipeline.run_script(project, ScriptProvider(), 1)
     assert graph.attempts == 2 and len(factories) == 1 and clients[0].is_closed
-    assert sum("本次未使用人物图谱，已回退原流程" in w for w in warnings) == 1
+    assert sum("身份（role）未提取" in w for w in warnings) == 1
+    assert not (project.root / "meta/character-graph-554779.json").exists()
     saved = json.loads(pipeline.Paths(project.root).script_warnings(1).read_text())
     assert saved["warnings"] == warnings
+    report = pipeline._load_matching_script_review(pipeline.Paths(project.root), 1)
+    assert report["schema_version"] == 4
 
 
 async def test_identity_write_failure_propagates_before_any_script_api(project, monkeypatch):
@@ -465,3 +477,27 @@ async def test_identity_write_failure_propagates_before_any_script_api(project, 
     with pytest.raises(OSError, match="identity disk full"):
         await pipeline.run_pipeline(project, provider, only=["script"])
     assert provider.calls == []
+
+
+async def test_script_prompt_gets_auto_discovered_aliases(project, monkeypatch):
+    sources = sample_sources()
+    record = source(133203, "summary", "学生会书记。", "/summary")
+    sources = SourceBundle.create(
+        subject_id=sources.subject_id, nodes=sources.nodes, records=(record,),
+    )
+    graph = validate_graph(GraphProposal(facts=(FactProposal(
+        character_id=133203, predicate="role", value="学生会书记",
+        citations=(Citation(source_id=record.id, quote="学生会书记"),),
+    ),), relations=(), dispositions=()), sources)
+    prepared = GraphPreparation(
+        status="ready", context=project_context(graph, {}), nodes=graph.nodes,
+        identity=None, diagnostics=(),
+        identity_write=ContextIdentityWrite(path=None, first_created=False),
+    )
+    path = pipeline.Paths(project.root).dialogue(1)
+    path.write_text(path.read_text().replace("对白0：", "书记："))
+    provider = ScriptProvider()
+    _, warnings = await pipeline.run_script(project, provider, 1, character_graph=prepared)
+    assert "- 书记 → 水之江梅" in provider.calls[0]["user"]
+    assert "自动别名：水之江梅 ← 书记" in warnings
+    assert project.aliases == {}

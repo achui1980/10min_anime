@@ -52,6 +52,7 @@ STAGE_FIELDS: dict[str, tuple[str, ...]] = {
         "aliases",
         "show",
         "render.rate",
+        "speaker_labels",
     ),
     "docgen": ("render.rate",),
     "voice": ("render.voice", "render.rate"),
@@ -189,6 +190,8 @@ def slice_payload(cfg: ProjectConfig, stage: str, episode: EpisodeConfig | None)
             }
         else:
             data[entry] = dumped[entry]
+    if not cfg.speaker_labels.enabled:
+        data.pop("speaker_labels", None)
     if "credits" in data and isinstance(data["credits"], dict):
         if cfg.credits.default_preview_range is None:
             data["credits"].pop("default_preview_range", None)

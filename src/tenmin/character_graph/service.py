@@ -32,8 +32,14 @@ from .cache import (
     write_context_identity,
 )
 from .context import CharacterContext, project_context
-from .models import GraphContractError, _FrozenModel, canonical_json
-from .normalize import normalize_graph
+from .models import (
+    CharacterNode,
+    GraphContractError,
+    _FrozenModel,
+    canonical_json,
+    validate_graph,
+)
+from .normalize import extract_facts, extract_roles, role_rows
 from .sources import GraphFetchError, GraphRequestContractError, fetch_sources
 
 log = logging.getLogger(__name__)
@@ -42,6 +48,7 @@ log = logging.getLogger(__name__)
 class GraphPreparation(_FrozenModel):
     status: Literal["unbound", "ready", "fallback"]
     context: CharacterContext | None
+    nodes: tuple[CharacterNode, ...] = ()
     identity: GraphIdentity | None
     diagnostics: tuple[str, ...]
     identity_write: ContextIdentityWrite
@@ -80,7 +87,7 @@ async def prepare_character_graph(
     subject_id = cfg.animeko_subject
     diagnostics = []
 
-    def finish(status, context=None, identity=None):
+    def finish(status, context=None, identity=None, nodes=()):
         written = write_context_identity(
             cfg.root, status=status, subject_id=subject_id, rules_version=RULES_VERSION,
             context_sha256=context.graph_sha256 if context else None,
@@ -91,7 +98,7 @@ async def prepare_character_graph(
             if on_event is not None:
                 on_event(message)
         return GraphPreparation(status=status, context=context, identity=identity,
-                                diagnostics=tuple(diagnostics), identity_write=written)
+                                nodes=nodes, diagnostics=tuple(diagnostics), identity_write=written)
 
     if subject_id is None:
         return finish("unbound")
@@ -108,11 +115,12 @@ async def prepare_character_graph(
         ))
 
     if cached is not None:
-        return finish("ready", context(cached.graph), identity)
+        return finish("ready", context(cached.graph), identity, cached.graph.nodes)
     usage = []
     provider = client = None
     provider_owned = client_owned = False
     graph = None
+    roles_ok = True
     stage = "sources"
     attempt = 0
 
@@ -139,11 +147,32 @@ async def prepare_character_graph(
             save_sources(path.with_suffix(".sources.json"), sources)
         stage = "normalize"
         attempt = 0  # Factory failure precedes any normalization complete call.
-        provider, provider_owned = _make_provider(
-            one_shot, reviewer=cfg.llm.factual_reviewer is not None,
-        )
-        graph = await normalize_graph(sources, provider=provider, model_config=one_shot,
-                                      usage=usage, on_event=event)
+        proposal = extract_facts(sources)
+        if role_rows(sources):
+            try:
+                provider, provider_owned = _make_provider(
+                    one_shot, reviewer=cfg.llm.factual_reviewer is not None,
+                )
+                roles, dropped = await extract_roles(
+                    sources, provider=provider, model_config=one_shot,
+                    usage=usage, on_event=event,
+                )
+                proposal = proposal.model_copy(update={
+                    "facts": (*proposal.facts, *roles), "unknowns": dropped,
+                })
+            except LLMError as exc:
+                roles_ok = False
+                message = (f"character_graph subject={subject_id} stage=normalize "
+                           f"attempt={attempt}/2 code={type(exc).__name__} "
+                           "身份（role）未提取，其余人物资料照常使用")
+                if diagnostics and "stage=normalize" in diagnostics[-1]:
+                    diagnostics[-1] = message
+                else:
+                    diagnostics.append(message)
+                log.warning(message)
+                if on_event is not None:
+                    on_event(message)
+        graph = validate_graph(proposal, sources)
     except (GraphFetchError, GraphContractError, LLMError) as exc:
         if isinstance(exc, (GraphFetchError, GraphRequestContractError)):
             stage, attempt = exc.stage, exc.attempts
@@ -176,10 +205,11 @@ async def prepare_character_graph(
     if graph is None:
         return finish("fallback", identity=identity)
     projected = context(graph)
-    save_graph_cache(path, GraphCache(
-        identity=identity, sources=sources, graph=graph,
-        source_sha256=digest(sources.model_dump(mode="json")),
-        graph_sha256=digest(graph.model_dump(mode="json")),
-        context_sha256=project_context(graph, {}).graph_sha256,
-    ))
-    return finish("ready", projected, identity)
+    if roles_ok:  # A graph missing roles is usable now but retried next run.
+        save_graph_cache(path, GraphCache(
+            identity=identity, sources=sources, graph=graph,
+            source_sha256=digest(sources.model_dump(mode="json")),
+            graph_sha256=digest(graph.model_dump(mode="json")),
+            context_sha256=project_context(graph, {}).graph_sha256,
+        ))
+    return finish("ready", projected, identity, graph.nodes)

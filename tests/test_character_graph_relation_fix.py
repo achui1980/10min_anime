@@ -25,9 +25,10 @@ from tenmin.character_graph.models import (
     canonical_json,
     validate_graph,
 )
+from tenmin.character_graph.normalize import RoleProposal
 from tenmin.config import LLMConfig, ProjectConfig
 
-from .character_graph_fakes import sample_sources, sister_proposal
+from .character_graph_fakes import sample_sources, sister_proposal, source
 from .test_character_graph_service import FakeProvider
 
 
@@ -212,9 +213,11 @@ def test_partial_graph_cache_roundtrip_and_old_rules_miss(tmp_path):
 
 async def test_partial_semantics_prepares_ready_once_and_reuses_cache(tmp_path, monkeypatch):
     sources = sample_sources()
-    proposal = sister_proposal(cite_only_generic_relation=True)
+    sources = SourceBundle.create(subject_id=sources.subject_id, nodes=sources.nodes,
+                                  records=(sources.records[0], sources.records[2],
+                                           source(160270, "summary", "姐姐。", "/summary")))
     save_sources(tmp_path / "meta/character-graph-554779.sources.json", sources)
-    provider = FakeProvider([proposal])
+    provider = FakeProvider([RoleProposal()])
     monkeypatch.setattr(service, "_make_provider", lambda *a, **k: (provider, True))
 
     def no_network():
@@ -224,13 +227,10 @@ async def test_partial_semantics_prepares_ready_once_and_reuses_cache(tmp_path, 
     cfg = ProjectConfig(show="offline", slug="offline", animeko_subject=554779).bind_root(tmp_path)
     first = await service.prepare_character_graph(cfg)
     assert first.status == "ready"
-    assert [(f.predicate, f.value) for f in first.context.facts] == [("gender", "男")]
+    assert {f.predicate for f in first.context.facts} == {"gender", "relatives_with"}
     assert len(provider.calls) == 1 and provider.closed
     second = await service.prepare_character_graph(cfg)
     assert second.context == first.context and len(provider.calls) == 1
-    path = tmp_path / "meta/character-graph-554779.diagnostics.json"
-    diagnostics = json.loads(path.read_text())
-    assert [d["code"] for d in diagnostics["graph_diagnostics"]] == ["unknown_direction"]
 
 
 def test_unrecognized_source_url_stays_semantically_unknown():

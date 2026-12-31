@@ -16,8 +16,15 @@ from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.util import load_yaml_guess_indent
 
 from tenmin import atomic, config_slices
+from tenmin.character_graph.aliases import discover_aliases
 from tenmin.character_graph.service import GraphPreparation, prepare_character_graph
-from tenmin.config import EpisodeConfig, ProjectConfig, _parse_project_yaml, load_project
+from tenmin.config import (
+    EpisodeConfig,
+    ProjectConfig,
+    Settings,
+    _parse_project_yaml,
+    load_project,
+)
 from tenmin.content_check.models import CheckOutcome, ContentCheckError
 from tenmin.content_check.service import check_video
 from tenmin.docgen.narration import render_narration
@@ -27,6 +34,7 @@ from tenmin.ingest.ocr_correction import prepare_asr, select_corrected
 from tenmin.ingest.resolve import _is_usable_cache, resolve_subtitle_source
 from tenmin.mask import DEFAULT_SIGMA, load_mask
 from tenmin.models import (
+    SPEECH_KINDS,
     DialogueTrack,
     Script,
     SignalReport,
@@ -47,8 +55,14 @@ from tenmin.render.subtitles import check_cue_legibility, render_ass
 from tenmin.render.timeline import build_timeline, detect_voice_pauses, sentence_cues
 from tenmin.render.tts import TTSEngine, synthesize_track
 from tenmin.render.video import render_video
+from tenmin.script import speakers
 from tenmin.script.factual_models import PersistedReviewReport, ReviewRun
-from tenmin.script.llm import LLMProvider, LLMSchemaError
+from tenmin.script.llm import (
+    LLMConfigurationError,
+    LLMError,
+    LLMProvider,
+    LLMSchemaError,
+)
 from tenmin.script.single import generate_script
 from tenmin.script.usage import UsageRecord, write_usage
 from tenmin.script.validate import ScriptValidationError
@@ -99,6 +113,8 @@ def episode_stem(episode: int) -> str:
 _ARTIFACTS: dict[str, tuple[str, str]] = {
     "dialogue": ("01_dialogue", ".dialogue.json"),
     "signals": ("02_signals", ".signals.json"),
+    # 推测的说话人；对白没变就复用，手改保留。
+    "speakers": ("01_dialogue", ".speakers.json"),
     "script": ("03_script", ".script.json"),
     # 诊断产物，不参与 script 新鲜度；报告用正式 script 字节摘要绑定。
     "script_review": ("03_script", ".review.json"),
@@ -198,6 +214,9 @@ class Paths:
 
     def dialogue(self, episode: int) -> Path:
         return self._artifact("dialogue", episode)
+
+    def speakers(self, episode: int) -> Path:
+        return self._artifact("speakers", episode)
 
     def signals(self, episode: int) -> Path:
         return self._artifact("signals", episode)
@@ -516,6 +535,8 @@ def _script_inputs(paths: Paths, episode: int) -> list[Path]:
     identity = paths.root / ".config/character-graph.json"
     if identity.exists():
         inputs.append(identity)
+    if paths.speakers(episode).exists():
+        inputs.append(paths.speakers(episode))
     return inputs
 
 
@@ -807,10 +828,87 @@ async def _prepare_script_graph(
     def on_event(message: str) -> None:
         if reporter is not None:
             reporter.substep("script", 0, 0, message)
-        if "--force" in message or "本次未使用人物图谱，已回退原流程" in message:
+        notices = ("--force", "本次未使用人物图谱，已回退原流程", "身份（role）未提取")
+        if any(notice in message for notice in notices):
             warnings.append(message)
 
     return await prepare_character_graph(cfg, on_event=on_event)
+
+
+def _with_auto_aliases(
+    cfg: ProjectConfig,
+    graph: GraphPreparation,
+    track: DialogueTrack,
+    glossary: dict[str, str],
+    warnings: list[str],
+) -> ProjectConfig:
+    """把图谱推出的称呼并进本次写稿用的 aliases；不回写 project.yaml。"""
+    if graph.context is None:
+        return cfg
+    found = discover_aliases(
+        graph.nodes, graph.context.facts, glossary,
+        (line.text for line in track.lines if line.kind in SPEECH_KINDS), cfg.aliases,
+    )
+    if not found:
+        return cfg
+    aliases = dict(cfg.aliases)
+    for name, terms in found.items():
+        aliases[name] = [*aliases.get(name, []), *terms]
+        warnings.append(f"自动别名：{name} ← {'、'.join(terms)}")
+    return cfg.model_copy(update={"aliases": aliases})
+
+
+async def _with_speakers(
+    cfg: ProjectConfig,
+    graph: GraphPreparation,
+    track: DialogueTrack,
+    glossary: dict[str, str],
+    usage: list[UsageRecord],
+    warnings: list[str],
+) -> DialogueTrack:
+    """给写稿用的对白轨副本补推测说话人；失败只警告，照原样写稿。"""
+    if not cfg.speaker_labels.enabled:
+        return track
+    path = Paths(cfg.root).speakers(track.episode)
+    cached = speakers.load_labels(path, track)
+    if cached is not None:
+        return speakers.apply_labels(track, cached)
+    facts: dict[int, list[str]] = {}
+    if graph.context is not None:
+        for fact in graph.context.facts:
+            if fact.predicate in ("gender", "role"):
+                facts.setdefault(fact.character_id, []).append(fact.value)
+    names = []
+    roster = []
+    for node in graph.nodes if facts else []:
+        if node.id not in facts:
+            continue
+        name = glossary.get(node.name) or node.name_cn or node.name
+        names.append(name)
+        roster.append(f"- {name}：{'，'.join(facts[node.id])}")
+    if not names:
+        warnings.append("说话人标注跳过：没有可用的人物图谱")
+        return track
+    model_cfg = cfg.llm.model_copy(update={
+        "model": cfg.speaker_labels.model,
+        "thinking": "adaptive",
+        "max_output_tokens": cfg.llm.max_output_tokens or speakers.MAX_OUTPUT_TOKENS,
+    })
+    provider = None
+    try:
+        provider = speakers.build_provider(model_cfg, Settings())
+        labels = await speakers.label_speakers(
+            track, roster, names, provider, model_cfg, usage,
+        )
+    except (LLMError, LLMConfigurationError) as error:
+        warnings.append(f"说话人标注失败：{error}")
+        return track
+    finally:
+        aclose = getattr(provider, "aclose", None)
+        if aclose is not None:
+            await aclose()
+    speakers.save_labels(path, track, labels)
+    return speakers.apply_labels(track, labels)
 
 
 async def run_script(
@@ -837,6 +935,7 @@ async def run_script(
         character_graph = await _prepare_script_graph(cfg, reporter, preparation_warnings)
     usage: list[UsageRecord] = []
     review_runs: list[ReviewRun] = []
+    script_cfg = _with_auto_aliases(cfg, character_graph, track, glossary, preparation_warnings)
     owned_reviewer = None
     if cfg.llm.factual_review_enabled and cfg.llm.factual_reviewer is not None and reviewer is None:
         from tenmin.config import Settings
@@ -845,8 +944,11 @@ async def run_script(
         reviewer = build_reviewer_provider(cfg.llm.factual_reviewer, Settings())
         owned_reviewer = reviewer
     try:
+        track = await _with_speakers(
+            cfg, character_graph, track, glossary, usage, preparation_warnings,
+        )
         script, warnings = await generate_script(
-            cfg, track, report, provider, reporter=reporter, glossary=glossary, usage=usage,
+            script_cfg, track, report, provider, reporter=reporter, glossary=glossary, usage=usage,
             review_runs=review_runs,
             **({"reviewer": reviewer} if reviewer is not None else {}),
             **({"character_context": character_graph.context}
