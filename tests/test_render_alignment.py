@@ -226,3 +226,10 @@ def test_short_remnant_consolidates_with_continuous_base(hold):
 def test_fixed_remnant_cannot_merge_across_jump_or_beat(source, beat):
     t = base([seg(0, 2, 0), seg(2, 5, source, beat)], [(2.5, 5)])
     assert run(t, [31.25])[0] is t
+
+
+def test_consolidated_remnant_keeps_original_outgoing_backtrack():
+    t = base([seg(0, 10, 10), seg(10, 12, 20), seg(12, 14, 12)], [(0, 9.5)])
+    new, msg = run(t, [5], minimum=1, back=5)
+    assert new.segments == [seg(0, 9.5, .25), seg(9.5, 12, 19.5), t.segments[-1]]
+    assert '采用 1' in msg and '冲突 0' in msg

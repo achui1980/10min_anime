@@ -188,7 +188,8 @@ def _join(left: _Piece, right: _Piece, limits: _Limits) -> _Piece | None:
         if any(abs(s.duration - (s.timeline_end - s.timeline_start)) > _EPS for s in (a, b)):
             return None
         segment = a.model_copy(update={'timeline_end': b.timeline_end, 'source_end': b.source_end})
-        return _Piece(segment, fixed=True, original=left.original or a)
+        # 合并段的下一跳沿用最右侧原段的起点判定是否为既有倒跳。
+        return _Piece(segment, fixed=True, original=right.original or b)
     return limits.fit(a.timeline_start, b.timeline_end, targets, fixed=fixed)
 
 
