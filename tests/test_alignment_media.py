@@ -16,16 +16,19 @@ from tenmin.render.subtitles import render_ass
 from tenmin.render.video import render_video
 from tenmin.script.alignment import CueRef, Part
 from tests.test_render_hold_alignment_media import (
-    assert_tone_endpoints, decode_audio, decoded_frame_numbers, ffmpeg, frame_pts,
+    assert_tone_endpoints, decode_audio, decoded_frame_numbers, ffmpeg, frame_pts, tone_amplitude,
 )
 
 
-def test_replaced_source_and_hold_stay_in_sync_through_short_cue_and_eof(tmp_path):
+@pytest.fixture(autouse=True)
+def require_media():
     if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
         pytest.skip('generated media needs ffmpeg/ffprobe')
     if b' subtitles ' not in ffmpeg(['-filters']):
         pytest.skip('generated render needs libass')
 
+
+def test_replaced_source_and_hold_stay_in_sync_through_short_cue_and_eof(tmp_path):
     # At 25 fps each frame has a unique gray level. Source seconds 5, 2 (hold)
     # and 7 have distinct tones; both target seconds are outside the base cut.
     source = tmp_path / 'source.mp4'
@@ -76,5 +79,61 @@ def test_replaced_source_and_hold_stay_in_sync_through_short_cue_and_eof(tmp_pat
     np.testing.assert_allclose(pts, np.arange(125) / 25, atol=1e-6)
     samples = decode_audio(output)
     assert len(samples) == 5 * 48000
+    for start in (0, 3):
+        assert tone_amplitude(samples, start + .06, start + 1.94, 1200) > .04
+    assert tone_amplitude(samples, 2.06, 2.94, 1200) < .002
     for start, frequency in [(25, 440), (50, 660), (100, 1000)]:
         assert_tone_endpoints(samples, frequency, pts[start], pts[start + 24] + 1 / 25, 1 / 25)
+
+
+def test_fractional_cuts_without_holds_survive_standalone_render(tmp_path):
+    fps = 24000 / 1001
+    source = tmp_path / 'source.mp4'
+    # [24,49) ends at 2.043708...; a millisecond trim admits forbidden frame 49.
+    # The last 25 frames reach EOF; 167/fps rounds upward at nine decimals.
+    starts = (24, 72, 167)
+    frequencies = (440, 660, 1000)
+    tones = '+'.join(f'0.12*sin(2*PI*{f}*t)*between(t,{n/fps},{(n+25)/fps})'
+                     for n, f in zip(starts, frequencies, strict=True))
+    ffmpeg(['-f', 'lavfi', '-i', "nullsrc=s=64x64:r=24000/1001:d=8,geq=lum='16+N':cb=128:cr=128",
+            '-f', 'lavfi', '-i', f"aevalsrc='{tones}':s=48000:d=8", '-video_track_timescale',
+            '24000', '-c:v', 'libx264', '-crf', '0', '-pix_fmt', 'yuv420p', '-c:a', 'alac', source])
+    total = 75 / fps
+    base = Timeline(episode=1, frame_rate=fps, total_seconds=total, narration_offsets=[0],
+                    segments=[TimelineSegment(beat_id='a', timeline_start=0, timeline_end=total,
+                                              source_start=0, source_end=total)],
+                    subtitles=[SubtitleCue(start=i*25/fps, end=(i+1)*25/fps, text='走。')
+                               for i in range(3)])
+    track = DialogueTrack(episode=1, duration=192/fps, exclude_ranges=[(49/fps, 60/fps)], lines=[
+        DialogueLine(idx=i, start=(n+12)/fps, end=(n+13)/fps, text='走', raw='走')
+        for i, n in enumerate(starts, 1)])
+    refs = [CueRef(i, 1, i, '走。') for i in range(1, 4)]
+    bindings = {r.id: [Part(text=r.text, dialogue_id=r.id)] for r in refs}
+    aligned, summary = apply_alignment(base, refs, bindings, track, source_duration=track.duration,
+                                       min_clip_seconds=1, max_backtrack_seconds=5)
+    assert '采用 3' in summary[0]
+    saved = tmp_path / 'timeline.json'
+    saved.write_text(aligned.model_dump_json())
+    timeline = Timeline.model_validate_json(saved.read_bytes())
+    ass = tmp_path / 'subtitles.ass'
+    ass.write_text(render_ass(timeline.subtitles, width=64, height=64, font_size=8))
+    ffmpeg(['-f', 'lavfi', '-i', f'sine=f=1200:r=48000:d={total}', tmp_path / 'voice.wav'])
+    voice = VoiceTrack(episode=1, chunks=[VoiceChunk(beat_id='a', index=1, text='走。走。走。',
+                                                    path='voice.wav', duration=total)])
+    mixed = tmp_path / 'mixed.m4a'
+    mix_audio(video=source, timeline=timeline, track=voice, voice_dir=tmp_path,
+              out_path=mixed, duck_db=0, audio_codec='alac')
+    output = tmp_path / 'render.mp4'
+    render_video(video=source, timeline=timeline, audio=mixed, ass=ass, out_path=output,
+                 encoder='libx264', width=64, height=64, crf='0', preset='ultrafast', tune='')
+    frames = decoded_frame_numbers(output).tolist()
+    assert 49 not in frames
+    assert frames == [n + offset for n in starts for offset in range(25)]
+    pts = frame_pts(output)
+    np.testing.assert_allclose(pts, np.arange(75) / fps, atol=1e-6)
+    samples = decode_audio(output)
+    assert len(samples) / 48000 == pytest.approx(total, abs=.001)
+    for i, frequency in enumerate(frequencies):
+        start, end = pts[i*25], pts[i*25 + 24] + 1/fps
+        assert tone_amplitude(samples, start + .06, end - .06, frequency) > .04
+        assert_tone_endpoints(samples, frequency, start, end, 1/fps)

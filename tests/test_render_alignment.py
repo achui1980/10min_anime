@@ -40,7 +40,11 @@ def run(t, mids, *, minimum=1, back=5, duration=100, refs=None, bindings=None, *
     new, warnings = apply_alignment(t, refs, bindings, track, source_duration=duration,
                                     min_clip_seconds=minimum, max_backtrack_seconds=back)
     assert t.model_dump() == before
-    assert new.model_dump(exclude={'segments'}) == t.model_dump(exclude={'segments'})
+    assert new.model_dump(exclude={'segments', 'alignment_frame_lock'}) == t.model_dump(exclude={'segments'})
+    if new is not t and t.frame_rate is not None:
+        assert new.model_dump()['alignment_frame_lock'] is True
+    else:
+        assert 'alignment_frame_lock' not in new.model_dump()
     if new is not t:
         assert all(x.timeline_end == y.timeline_start for x, y in pairwise(new.segments))
     assert new.segments[-1].timeline_end == t.segments[-1].timeline_end

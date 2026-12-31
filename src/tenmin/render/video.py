@@ -16,7 +16,7 @@ from pathlib import Path
 from tenmin.atomic import atomic_path
 from tenmin.config import DEFAULT_RENDER
 from tenmin.mask import DEFAULT_SIGMA, MaskRange, blur_filter
-from tenmin.models import Timeline
+from tenmin.models import Timeline, TimelineSegment
 from tenmin.progress import NullProgressReporter, ProgressReporter, percent_reporter
 from tenmin.render.ffmpeg import (
     FFmpegError,
@@ -66,14 +66,14 @@ def _require_cfr(
     One timebase tick permits rational-rate timestamp quantization, not drops.
     """
     if not math.isfinite(frame_rate) or frame_rate <= 0:
-        raise FFmpegError("留白帧计数渲染需要有限正数 CFR 帧率")
+        raise FFmpegError("帧计数渲染需要有限正数 CFR 帧率")
     log = run(["-hide_banner", "-i", str(video), "-map", "0:v:0", "-an",
                "-vf", "showinfo", "-fps_mode", "passthrough", "-f", "null", "-"],
               ffmpeg=ffmpeg)
     base = re.search(r"config in time_base:\s*(\d+)/(\d+)", log)
     pts = [int(p) for p in re.findall(r"\bn:\s*\d+\s+pts:\s*(-?\d+)", log)]
     if base is None or len(pts) < 2:
-        raise FFmpegError("无法验证源视频 CFR 时间戳，拒绝留白帧计数渲染")
+        raise FFmpegError("无法验证源视频 CFR 时间戳，拒绝帧计数渲染")
     tick = Fraction(int(base[1]), int(base[2]))
     period = 1 / Fraction(frame_rate).limit_denominator(1_000_000)
     # Only consumed spans need CFR; damaged PTS in unrelated source sections
@@ -89,7 +89,9 @@ def _require_cfr(
     for (lo, hi), count in zip(spans, required_counts, strict=True):
         if count <= 0:
             continue  # This fragment is also omitted by the renderer.
-        start = Fraction(f"{lo:.9f}")  # Match the emitted trim parameter.
+        # trim rescales its start to the input timebase. Comparing the decimal
+        # directly can skip a rational boundary by <1 ns and falsely reject EOF.
+        start = math.floor(Fraction(f"{lo:.9f}") / tick + Fraction(1, 2)) * tick
         end = Fraction(f"{hi:.9f}")
         first = next((i for i, t in enumerate(times) if t >= start), len(pts))
         after = next((i for i in range(first, len(pts)) if times[i] >= end), len(pts))
@@ -107,7 +109,7 @@ def _require_cfr(
                 times[first] - start > period + tick or
                 (consumed_end <= len(pts) and times[consumed_end - 1] >= end + period + tick) or
                 (after == len(pts) and times[-1] + period + tick < end)):
-            raise FFmpegError("选用源片段变帧率或可用 CFR 帧数不足，拒绝留白帧计数渲染")
+            raise FFmpegError("选用源片段变帧率或可用 CFR 帧数不足，拒绝帧计数渲染")
 
 
 def segment_input_args(video: Path, source_start: float, source_end: float) -> list[str]:
@@ -168,6 +170,18 @@ def frame_rate_arg(frame_rate: float) -> str:
     return str(Fraction(frame_rate).limit_denominator(1_000_000))
 
 
+def _locked_rate(timeline: Timeline, frame_rate: float | None) -> float | None:
+    # Persisted alignment cuts use the grid on which their source windows were validated.
+    if timeline.alignment_frame_lock:
+        return timeline.frame_rate
+    return frame_rate if timeline.hold_windows else None
+
+
+def _output_frames(segment: TimelineSegment, fps: float) -> int:
+    return (_directional_frame_count(segment.timeline_end, fps, up=True) -
+            _directional_frame_count(segment.timeline_start, fps, up=True))
+
+
 def build_render_args(
     *,
     video: Path,
@@ -202,24 +216,24 @@ def build_render_args(
         raise ValueError("timeline 里没有任何 segment，无法渲染")
 
     parts: list[str] = []
-    frame_locked = bool(timeline.hold_windows) and frame_rate is not None
+    locked_rate = _locked_rate(timeline, frame_rate)
+    if locked_rate is not None:
+        frame_rate = locked_rate
     labels = []
     for index, segment in enumerate(timeline.segments):
         # trim 用的仍然是原片时间戳（靠 -copyts 保住），所以这两个数字与「满长度
         # 输入」时代一模一样。format=yuv420p 显式写出来是为了 concat 前两路
         # （正片与片尾卡）格式确定：ffmpeg 的格式协商结果**跟图的形状有关**，
         # 不该靠它现场猜（实测加上之后产物 md5 逐字节不变）。
-        if frame_locked:
-            # Silence boundaries follow real MP3 seconds. Independently trimming
-            # each split rounds every length up, shifting later quotes by several
-            # frames. Allocate frames from cumulative output boundaries instead.
+        if locked_rate is not None:
+            # Millisecond trims can admit a forbidden frame at a fractional cut.
+            # Allocate frames from cumulative output boundaries for the whole edit.
             # A sub-frame outside piece may own no output frame; do not freeze it.
-            count = (_directional_frame_count(segment.timeline_end, frame_rate, up=True) -
-                     _directional_frame_count(segment.timeline_start, frame_rate, up=True))
+            count = _output_frames(segment, locked_rate)
             if count <= 0:
                 continue
             trim = (f"trim=start={segment.source_start:.9f},trim=end_frame={count},"
-                    f"setpts=N/({frame_rate_arg(frame_rate)}*TB)")
+                    f"setpts=N/({frame_rate_arg(locked_rate)}*TB)")
         else:
             trim = (f"trim=start={segment.source_start:.3f}:end={segment.source_end:.3f},"
                     "setpts=PTS-STARTPTS")
@@ -230,7 +244,7 @@ def build_render_args(
     # concat derives each segment's duration from its last frame. Single-frame
     # fragments can contribute zero PTS duration; rebuild the final CFR clock
     # from the allocated frame count, never from a sum of per-piece durations.
-    clock = f",setpts=N/({frame_rate_arg(frame_rate)}*TB)" if frame_locked else ""
+    clock = f",setpts=N/({frame_rate_arg(locked_rate)}*TB)" if locked_rate is not None else ""
     parts.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{clock}[vcat]")
     if mask_ranges:
         # 模糊插在 concat 之后、subtitles 之前 —— 这是整套功能的要害：
@@ -374,13 +388,11 @@ def render_video(
     # 停在 99% 或提前撞 100%。
     total_seconds = timeline.output_seconds(outro_seconds)
 
-    if timeline.hold_windows and frame_rate is not None:
-        _require_cfr(video, frame_rate, ffmpeg=ffmpeg,
+    locked_rate = _locked_rate(timeline, frame_rate)
+    if locked_rate is not None:
+        _require_cfr(video, locked_rate, ffmpeg=ffmpeg,
                      spans=[(s.source_start, s.source_end) for s in timeline.segments],
-                     required_counts=[
-                         _directional_frame_count(s.timeline_end, frame_rate, up=True) -
-                         _directional_frame_count(s.timeline_start, frame_rate, up=True)
-                         for s in timeline.segments])
+                     required_counts=[_output_frames(s, locked_rate) for s in timeline.segments])
 
     with atomic_path(out_path) as part:
         args = build_render_args(

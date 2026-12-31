@@ -2091,6 +2091,7 @@ async def _prepare_episode_alignment(
     warnings.extend(result.warnings)
     # 机器摘要不含人工替换和模型重算的输出。按实际消费的内容决定重剪。
     payload = {
+        'timeline_version': 2,  # 旧绑定时间轴缺少逐帧渲染标记；复用机器绑定，重建时间轴。
         'input': result.digest,
         'bindings': {i: [part.model_dump() for part in parts]
                      for i, parts in result.bindings.items()},

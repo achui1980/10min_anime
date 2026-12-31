@@ -150,6 +150,7 @@ def test_selection_and_config(project):
     run(cfg, "timeline", start="alignment")
     assert source(paths) == 100
     assert not list(cfg.root.rglob("*alignment*"))
+    assert 'alignment_frame_lock' not in json.loads(paths.timeline(2).read_bytes())
     cfg.alignment.enabled = True
     run(cfg, "audio", "render")
     assert model.calls == 0
@@ -229,6 +230,7 @@ def test_effective_bindings_and_continuity_drive_consumption(project):
     run(cfg, "timeline")
     assert source(paths) < 51
     timeline = paths.timeline(2)
+    assert json.loads(timeline.read_bytes())['alignment_frame_lock'] is True
     old = timeline.stat().st_mtime_ns
     run(cfg, "timeline")
     assert timeline.stat().st_mtime_ns == old
@@ -249,6 +251,7 @@ def test_effective_bindings_and_continuity_drive_consumption(project):
     assert timeline.stat().st_mtime_ns == old
     run(cfg, "timeline")
     assert source(paths) == 100
+    assert 'alignment_frame_lock' not in json.loads(timeline.read_bytes())
     override.unlink()
     run(cfg, "timeline")
     assert source(paths) < 51

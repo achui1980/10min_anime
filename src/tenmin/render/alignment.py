@@ -355,7 +355,9 @@ def apply_alignment(
             counts['冲突'] += len(targets)
             break
         counts['采用'] = len(targets)
-        result = timeline.model_copy(update={'segments': segments})
+        result = timeline.model_copy(update={
+            'segments': segments, 'alignment_frame_lock': timeline.frame_rate is not None,
+        })
         break
     labels = ('候选', '采用', '无依据', '太短', '冲突', '禁区', '原样')
     summary = '，'.join(f'{k} {counts[k]}' for k in labels)

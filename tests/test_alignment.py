@@ -150,8 +150,17 @@ async def test_identity_and_damage(args, fake):
         new = await prepare_alignment(**args)
         assert new.digest != result.digest
         result = new
-    args['cues'][1] = replace(args['cues'][1], chunk=2)
-    assert (await prepare_alignment(**args)).digest != result.digest
+
+
+@pytest.mark.parametrize('change', [{'chunk': 2}, {'ordinal': 1}, {'text': '快走'}])
+async def test_cue_identity_invalidates_cache(args, fake, change):
+    original = await prepare_alignment(**args)
+    cue = replace(args['cues'][1], **change)
+    args['cues'][1] = cue
+    fake.reply = {'cues': [row(1, 1), row(2, 3, cue.text)]}
+    updated = await prepare_alignment(**args)
+    assert updated.digest != original.digest
+    assert len(fake.requests) == 2
 
 
 async def test_overrides_are_independent(args, fake):

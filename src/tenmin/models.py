@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 LineKind = Literal["dialogue", "monologue", "screen_text", "credits", "noise"]
 
@@ -445,6 +445,16 @@ class Timeline(_StageModel):
     # 各自探一次的话，中途换了源片就会静默错位，而这个字段让 timeline.json 自证
     # 它是按哪个帧率算的。存量 timeline.json 没有这个键 → None → 退回老行为。
     frame_rate: float | None = None
+
+    # 仅在实际采用按帧绑定的剪辑时写入，单跑 render 无需读取绑定缓存或项目开关。
+    alignment_frame_lock: bool = False
+
+    @model_serializer(mode='wrap')
+    def _serialize_timeline(self, handler):
+        data = handler(self)
+        if not self.alignment_frame_lock:
+            data.pop('alignment_frame_lock', None)  # 保持旧时间轴逐字节兼容
+        return data
 
     def output_seconds(self, outro_seconds: float) -> float:
         """成片总长：正片（total_seconds）+ 片尾卡片。**全项目唯一定义。**
