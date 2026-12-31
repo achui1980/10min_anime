@@ -1104,6 +1104,11 @@ async def run_script(
     if len(review_runs) != 1:
         raise RuntimeError(f"generate_script review_runs 必须恰好一份，实际 {len(review_runs)}")
     review = review_runs[0]
+    # 正式稿先于诊断文件发布；中途失败时，旧摘要不能替新稿证明已消费。
+    # 关闭事件也要覆盖先前的消费记录；从未启用的项目不创建标记。
+    consumption = _consumption(paths, episode)
+    if prepared.event_digest is not None or consumption.exists():
+        atomic.write_text(consumption, 'pending')
     _write_json(paths.script(episode), script.model_dump_json(indent=2))
     # 正式稿只序列化一次。读取落盘字节，连写入层的编码/换行也纳入身份。
     metadata = {
@@ -1169,9 +1174,9 @@ async def run_script(
     )
     # 独立提取不改变旧稿的消费记录。仅在正式稿及诊断文件全部写完后更新。
     if prepared.event_digest is None:
-        _consumption(paths, episode).unlink(missing_ok=True)
+        consumption.unlink(missing_ok=True)
     else:
-        atomic.write_text_if_changed(_consumption(paths, episode), prepared.event_digest)
+        atomic.write_text_if_changed(consumption, prepared.event_digest)
     return script, warnings
 
 
@@ -2488,7 +2493,8 @@ async def run_pipeline(
     # Empty batches (pre-filled episodes without sources) have nothing to generate.
     character_graph = None
     if ("script" in wanted or (enabled and "events" in wanted)) and target_numbers:
-        character_graph = await _prepare_script_graph(cfg, reporter, warnings)
+        graph_reporter = reporter if 'script' in wanted else None
+        character_graph = await _prepare_script_graph(cfg, graph_reporter, warnings)
 
     # --- script 阶段的有界预取 ---
     # 值为 None 表示「这一集的 script 已经最新，不用跑」（跟「还没决定」区分开，
@@ -2514,6 +2520,10 @@ async def run_pipeline(
         prepared = None
         if enabled:
             prepared = await prepare(number)
+            # _is_fresh 会忽略缺失的输入，但写稿必须有本集的 signals。
+            signals = paths.signals(number)
+            if not signals.is_file():
+                raise FileNotFoundError(f'缺少信号产物 {signals}，请先跑 signals 阶段')
             if script_fresh(number, prepared.event_digest):
                 return None, prepared.warnings
         return await run_script(

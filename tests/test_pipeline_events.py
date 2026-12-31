@@ -232,3 +232,73 @@ async def test_explicit_from_events_needs_signals_only_for_script(tmp_path, monk
     with pytest.raises(FileNotFoundError, match='signals'):
         await run_pipeline(cfg, main, from_stage='events')
     assert p.events(2).exists() and not p.script(2).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('disable', [False, True])
+async def test_partial_publication_cannot_reuse_previous_event_identity(
+    tmp_path, monkeypatch, disable,
+):
+    cfg, p = project(tmp_path)
+    cfg.events.enabled = True
+    original = fake_script_response()
+    changed = original.model_copy(deep=True)
+    changed.beats[0].label = '第二版开场'
+    main = FakeProvider([REPLY, original, changed, original])
+    await run_pipeline(cfg, main, only=['script'])
+    first = p.script(2).read_bytes()
+    if disable:
+        cfg.events.enabled = False
+    else:
+        name = json.loads(p.events(2).read_text())['events'][0]['id']
+        p.events_overrides(2).write_text(json.dumps({name: {'score': 1}}))
+
+    write = pipeline._write_json
+
+    def fail_warnings(path, text):
+        if path == p.script_warnings(2):
+            raise OSError('diagnostic failed')
+        write(path, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, '_write_json', fail_warnings)
+        with pytest.raises(OSError, match='diagnostic failed'):
+            await run_pipeline(cfg, main, only=['script'])
+    assert '第二版开场' in p.script(2).read_text()
+    cfg.events.enabled = True
+    p.events_overrides(2).unlink(missing_ok=True)
+    await run_pipeline(cfg, main, only=['script'])
+    assert p.script(2).read_bytes() == first
+    await run_pipeline(cfg, main, only=['script'])
+    assert len(main.calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_from_events_checks_signals_even_with_fresh_script(tmp_path, monkeypatch):
+    cfg, p = project(tmp_path)
+    monkeypatch.setattr(pipeline, 'preflight', lambda *args, **kwargs: None)
+    main = FakeProvider([REPLY, fake_script_response()])
+    await run_pipeline(cfg, main, only=['events', 'script'])
+    p.signals(2).unlink()
+    with pytest.raises(FileNotFoundError, match='signals'):
+        await run_pipeline(cfg, main, from_stage='events')
+    assert len(main.calls) == 2
+
+
+def test_cli_events_only_omits_script_graph_progress(tmp_path, monkeypatch):
+    project(tmp_path)
+    monkeypatch.setattr(cli, 'build_provider', lambda *_: FakeProvider([REPLY]))
+    prepare = pipeline.prepare_character_graph
+
+    async def graph(cfg, *, on_event):
+        on_event('正在准备人物图谱')
+        on_event('本次未使用人物图谱，已回退原流程')
+        return await prepare(cfg, on_event=on_event)
+
+    monkeypatch.setattr(pipeline, 'prepare_character_graph', graph)
+    result = CliRunner().invoke(cli.app, [
+        'run', 'demo', '--work-dir', str(tmp_path), '--episode', '2', '--only', 'events',
+    ])
+    assert result.exit_code == 0, result.output
+    assert '本次未使用人物图谱' in result.output
+    assert 'script 本次未使用人物图谱' not in result.output and '0/0' not in result.output
