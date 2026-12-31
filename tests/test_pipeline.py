@@ -129,11 +129,26 @@ def fake_script_response(episode: int = 2):
     )
 
 
+def test_events_selection(project):
+    from tenmin.pipeline import events_enabled, resolve_stages
+
+    assert resolve_stages(only=['script','events']) == ['events','script']
+    assert not events_enabled(project)
+    assert not events_enabled(project, from_stage="signals")
+    assert not events_enabled(project, only=["script"])
+    assert events_enabled(project, only=["events", "script"])
+    assert events_enabled(project, from_stage="events")
+    project.events.enabled = True
+    assert events_enabled(project, only=["script"])
+    assert events_enabled(project, from_stage="script")
+
+
 def test_stage_names():
     assert STAGES == [
         "ingest",
         "translate",
         "signals",
+        "events",
         "script",
         "docgen",
         "voice",
@@ -147,6 +162,7 @@ def test_stage_names():
 def test_stages_from_middle():
     assert stages_from("signals") == [
         "signals",
+        "events",
         "script",
         "docgen",
         "voice",
@@ -291,6 +307,9 @@ async def test_missing_voice_chunk_cannot_skip_fresh_timeline(project, monkeypat
 FROZEN_LAYOUT = {
     "dialogue": "01_dialogue/E02.dialogue.json",
     "signals": "02_signals/E02.signals.json",
+    "events": "02_signals/E02.events.json",
+    "events_usage": "02_signals/E02.events.usage.json",
+    "events_overrides": "02_signals/E02.events.overrides.json",
     "script": "03_script/E02.script.json",
     "script_review": "03_script/E02.review.json",
     "script_review_drafts": "03_script/E02.review-drafts.json",

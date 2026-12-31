@@ -78,6 +78,17 @@ def test_the_stage_table_covers_exactly_the_pipeline_stages():
     assert list(STAGE_FIELDS) == STAGES
 
 
+def test_events_use_content_identity_instead_of_a_config_slice(tmp_path):
+    cfg = _cfg(tmp_path)
+    before = _payloads(cfg)
+    slice_payload_disabled = before["script"]
+    assert 'events' not in slice_payload_disabled
+    assert cfg.events.enabled is False
+    cfg.events.enabled = True
+    assert _payloads(cfg) == before
+    assert before["events"] == "{}\n"
+
+
 def test_every_config_leaf_is_mapped_or_excluded():
     mapped = set().union(*(_covered(e) for fields in STAGE_FIELDS.values() for e in fields))
     assert _leaves() - mapped - EXCLUDED == set()
@@ -411,7 +422,7 @@ def test_write_slices_writes_one_file_per_stage_and_episode(tmp_path):
     cfg = _cfg(tmp_path)
     write_slices(cfg, cfg.episodes)
     names = sorted(p.name for p in (tmp_path / ".config").iterdir())
-    expected = ["signals.json", *(f"E02.{s}.json" for s in STAGES if s != "signals")]
+    expected = ["signals.json", *(f"E02.{s}.json" for s in STAGES if s not in {"signals", "events"})]
     assert names == sorted(expected)
 
 

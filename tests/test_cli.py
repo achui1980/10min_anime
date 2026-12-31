@@ -91,6 +91,7 @@ def test_init_template_carries_content_check_defaults(work):
     assert result.exit_code == 0, out(result)
     data = yaml.safe_load((work / "saijo" / "project.yaml").read_text(encoding="utf-8"))
     assert data["content_check"] == DEFAULT_CONTENT_CHECK.model_dump(mode="json")
+    assert data["events"] == {"enabled": False}
 
 
 def test_init_refuses_to_clobber(work):
@@ -190,6 +191,27 @@ def test_run_without_only_passes_none(tmp_path, monkeypatch):
     result = runner.invoke(app, ["run", "akujo2", "--work-dir", str(tmp_path)])
     assert result.exit_code == 0, out(result)
     assert captured["only"] is None
+
+
+def test_only_events_builds_main_provider_and_hides_old_outputs(tmp_path, monkeypatch):
+    root = _minimal_project(tmp_path)
+    (root / "07_render").mkdir()
+    (root / "07_render/E02.mp4").touch()
+    sentinel = object()
+    calls = []
+
+    async def fake_pipeline(cfg, provider, **kwargs):
+        calls.append((provider, kwargs["only"], kwargs["tts_engine"]))
+        return ["event warning"]
+
+    monkeypatch.setattr("tenmin.cli.run_pipeline", fake_pipeline)
+    monkeypatch.setattr("tenmin.cli.build_provider", lambda llm, settings: sentinel)
+    monkeypatch.setattr("tenmin.cli.build_tts_engine", lambda cfg: pytest.fail("unexpected TTS"))
+    result = runner.invoke(app, ["run", "akujo2", "--work-dir", str(tmp_path), "--only", "events"])
+    assert result.exit_code == 0, out(result)
+    assert calls == [(sentinel, ["events"], None)]
+    assert "event warning" in out(result)
+    assert "E02.mp4" not in out(result)
 
 
 def test_run_only_translate_still_builds_a_provider(tmp_path, monkeypatch):

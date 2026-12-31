@@ -44,6 +44,7 @@ from tenmin.pipeline import (
     STAGES,
     Paths,
     _find_episode,
+    events_enabled,
     register_episode,
     resolve_stages,
     run_pipeline,
@@ -276,7 +277,7 @@ def run(
     srt: Path | None = SRT_OPTION,
     video: Path | None = VIDEO_OPTION,
 ) -> None:
-    """跑流水线：ingest→translate→signals→script→docgen→voice→timeline→audio→render→check。"""
+    """跑流水线：ingest→translate→signals→events→script→docgen→voice→timeline→audio→render→check。"""
     project_file = _project_file(work_dir, slug)
 
     # 三条规则（原来是「--srt 与 --video 必须一起传」那一条对称的规则）：
@@ -314,9 +315,10 @@ def run(
         raise typer.Exit(code=2) from error
 
     provider = None
-    # translate 也吃 provider（它是第二个要 LLM 的阶段）。漏掉它的话
-    # `--only translate` 会带着 provider=None 进 run_pipeline，炸在翻译那一层。
-    if {"script", "translate"} & set(stages) and (
+    extract_events = "events" in stages and events_enabled(
+        cfg, only=only_stages, from_stage=from_stage
+    )
+    if (extract_events or {"script", "translate"} & set(stages)) and (
         episode is not None or any(ep.has_source for ep in cfg.episodes)
     ):
         try:
@@ -355,6 +357,9 @@ def run(
 
     for warning in warnings:
         typer.secho(f"[warn] {warning}", fg="yellow")
+
+    if stages == ["events"]:
+        return  # 流水线已展示本次清单，不列出磁盘上的旧稿和成片。
 
     explicit_check = (only_stages is not None and "check" in only_stages) or (
         only_stages is None and from_stage == "check"

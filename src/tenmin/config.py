@@ -701,6 +701,12 @@ class OcrConfig(StrictModel):
     asr_assist: bool = False
 
 
+class EventsConfig(StrictModel):
+    """写稿前使用主模型提取本集高能事件。"""
+
+    enabled: bool = False
+
+
 class SpeakerLabelConfig(StrictModel):
     """写稿前让模型推测每句对白的说话人。沿用 llm 的 provider，只换模型。"""
 
@@ -739,6 +745,7 @@ class ProjectConfig(StrictModel):
     ocr: OcrConfig = Field(default_factory=OcrConfig)
     content_check: ContentCheckConfig = Field(default_factory=ContentCheckConfig)
     speaker_labels: SpeakerLabelConfig = Field(default_factory=SpeakerLabelConfig)
+    events: EventsConfig = Field(default_factory=EventsConfig)
 
     _root: Path = PrivateAttr(default=Path("."))
 

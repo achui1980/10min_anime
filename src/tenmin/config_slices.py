@@ -29,7 +29,7 @@ EPISODE = "episode"
 # signals 全局执行且配置不含集号；ingest 虽也全局执行，却依赖每集的输入。
 PROJECT_LEVEL_STAGES = frozenset({"signals"})
 
-# 键顺序跟 pipeline.STAGES 一致。整段子配置会自动扣掉 EXCLUDED。
+# 键顺序跟 pipeline.STAGES 一致。events 按输入摘要复用，无独立配置切片。
 STAGE_FIELDS: dict[str, tuple[str, ...]] = {
     "ingest": ("locale", "ingest", "credits", "asr", "ocr", "glossary", "show", EPISODE),
     # 翻译只读取术语表、provider 构造参数；对白轨是它的上游数据输入。
@@ -43,6 +43,7 @@ STAGE_FIELDS: dict[str, tuple[str, ...]] = {
         "llm.max_output_tokens",
     ),
     "signals": ("signals",),
+    "events": (),
     "script": (
         "llm",
         "validate_script",
@@ -109,6 +110,7 @@ EXCLUDED: frozenset[str] = frozenset(
     {
         "slug",
         "animeko_subject",
+        "events.enabled",  # 写稿新鲜度由本次生效的事件内容决定，含命令行显式启用。
         "credits.op_reference",
         "credits.ed_reference",
         "credits.op_length",
@@ -234,7 +236,9 @@ def write_slice(path: Path, payload: str) -> None:
 
 def write_slices(cfg: ProjectConfig, episodes: Sequence[EpisodeConfig]) -> None:
     """项目级阶段写一份，其余阶段按传入的集各写一份。"""
-    for stage in STAGE_FIELDS:
+    for stage, fields in STAGE_FIELDS.items():
+        if not fields:
+            continue
         if stage in PROJECT_LEVEL_STAGES:
             write_slice(slice_path(cfg.root, stage, None), slice_payload(cfg, stage, None))
             continue

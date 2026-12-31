@@ -86,6 +86,7 @@ STAGES = [
     "ingest",
     "translate",
     "signals",
+    "events",
     "script",
     "docgen",
     "voice",
@@ -113,6 +114,9 @@ def episode_stem(episode: int) -> str:
 _ARTIFACTS: dict[str, tuple[str, str]] = {
     "dialogue": ("01_dialogue", ".dialogue.json"),
     "signals": ("02_signals", ".signals.json"),
+    "events": ("02_signals", ".events.json"),
+    "events_usage": ("02_signals", ".events.usage.json"),
+    "events_overrides": ("02_signals", ".events.overrides.json"),
     # 推测的说话人；对白没变就复用，手改保留。
     "speakers": ("01_dialogue", ".speakers.json"),
     "script": ("03_script", ".script.json"),
@@ -221,6 +225,15 @@ class Paths:
     def signals(self, episode: int) -> Path:
         return self._artifact("signals", episode)
 
+    def events(self, episode: int) -> Path:
+        return self._artifact("events", episode)
+
+    def events_usage(self, episode: int) -> Path:
+        return self._artifact("events_usage", episode)
+
+    def events_overrides(self, episode: int) -> Path:
+        return self._artifact("events_overrides", episode)
+
     def script(self, episode: int) -> Path:
         return self._artifact("script", episode)
 
@@ -310,6 +323,14 @@ def stages_from(stage: str) -> list[str]:
     if stage not in STAGES:
         raise ValueError(f"未知阶段 {stage!r}，可选：{', '.join(STAGES)}")
     return STAGES[STAGES.index(stage) :]
+
+
+def events_enabled(
+    cfg: ProjectConfig, *, only: Sequence[str] | None = None, from_stage: str = "ingest"
+) -> bool:
+    """传原始选择；从上游展开的阶段列表也含 events，但不代表显式启用。"""
+    enabled = cfg.events.enabled or 'events' in (only or []) or from_stage == 'events'
+    return enabled
 
 
 def resolve_stages(
