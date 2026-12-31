@@ -82,7 +82,8 @@ from tenmin.translate.srt_writer import render_zh_srt
 # **之前**就把所有集跑完），而 translate 住在纵向循环里 —— 所以真实执行顺序是 signals
 # 先于 translate。这不违反任何依赖：signals 不读对白文本，只看时间戳与字数，跟语言无关。
 # 这张表里的位置表达的是「逻辑上它紧跟 ingest」以及 --only / --from 的语义顺序。
-STAGES = [
+# GUI 默认全选 STAGES；仅 CLI 展开可选的收费提取阶段。
+CLI_STAGES = [
     "ingest",
     "translate",
     "signals",
@@ -95,6 +96,7 @@ STAGES = [
     "render",
     "check",
 ]
+STAGES = [stage for stage in CLI_STAGES if stage != "events"]
 
 
 def episode_stem(episode: int) -> str:
@@ -319,38 +321,40 @@ class Paths:
         return self._artifact("ocr_cache", episode)
 
 
-def stages_from(stage: str) -> list[str]:
-    if stage not in STAGES:
-        raise ValueError(f"未知阶段 {stage!r}，可选：{', '.join(STAGES)}")
-    return STAGES[STAGES.index(stage) :]
+def stages_from(stage: str, *, include_events: bool = False) -> list[str]:
+    stages = CLI_STAGES if include_events or stage == "events" else STAGES
+    if stage not in stages:
+        raise ValueError(f"未知阶段 {stage!r}，可选：{', '.join(stages)}")
+    return stages[stages.index(stage) :]
 
 
 def events_enabled(
     cfg: ProjectConfig, *, only: Sequence[str] | None = None, from_stage: str = "ingest"
 ) -> bool:
     """传原始选择；从上游展开的阶段列表也含 events，但不代表显式启用。"""
-    enabled = cfg.events.enabled or 'events' in (only or []) or from_stage == 'events'
-    return enabled
+    explicit = "events" in only if only is not None else from_stage == "events"
+    return cfg.events.enabled or explicit
 
 
 def resolve_stages(
-    *, from_stage: str = "ingest", only: Sequence[str] | None = None
+    *, from_stage: str = "ingest", only: Sequence[str] | None = None, include_events: bool = False
 ) -> list[str]:
-    """把 --from / --only 解析成实际要跑的阶段列表，永远按 STAGES 的顺序返回。
+    """按流水线顺序解析阶段。默认保留旧视图，显式选择 events 或 include_events 时展开。
 
     CLI 与 run_pipeline 共用这一份实现。原先两边各算一遍（cli.py 算出来只为校验，
     再把 only/from_stage 原样传给 run_pipeline 让它重算），两份逻辑随时会分叉。
 
-    only 给了就忽略 from_stage。只是过滤 STAGES，所以传进来的顺序无所谓、重复也无所谓；
+    only 给了就忽略 from_stage。只过滤阶段表，所以传进来的顺序无所谓、重复也无所谓；
     含未知阶段则抛 ValueError。only 传空序列（不是 None）表示「什么都不跑」，
     这个语义是刻意保留的既有行为。
     """
     if only is not None:
-        unknown = [stage for stage in only if stage not in STAGES]
+        stages = CLI_STAGES if include_events or "events" in only else STAGES
+        unknown = [stage for stage in only if stage not in stages]
         if unknown:
-            raise ValueError(f"未知阶段 {unknown[0]!r}，可选：{', '.join(STAGES)}")
-        return [stage for stage in STAGES if stage in only]
-    return stages_from(from_stage)
+            raise ValueError(f"未知阶段 {unknown[0]!r}，可选：{', '.join(stages)}")
+        return [stage for stage in stages if stage in only]
+    return stages_from(from_stage, include_events=include_events)
 
 
 # 两个都走 atomic.write_text：产物半途被打断时，正式路径上要么是完整的旧内容、

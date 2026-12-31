@@ -193,6 +193,16 @@ def test_run_without_only_passes_none(tmp_path, monkeypatch):
     assert captured["only"] is None
 
 
+def test_run_lists_events_in_help_and_stage_choices(tmp_path):
+    _minimal_project(tmp_path)
+    help_result = runner.invoke(app, ["run", "--help"])
+    assert help_result.exit_code == 0, out(help_result)
+    assert "events" in out(help_result)
+    result = runner.invoke(app, ["run", "akujo2", "--work-dir", str(tmp_path), "--only", "bad"])
+    assert result.exit_code == 2
+    assert "signals, events, script" in out(result)
+
+
 def test_only_events_builds_main_provider_and_hides_old_outputs(tmp_path, monkeypatch):
     root = _minimal_project(tmp_path)
     (root / "07_render").mkdir()

@@ -29,7 +29,7 @@ EPISODE = "episode"
 # signals 全局执行且配置不含集号；ingest 虽也全局执行，却依赖每集的输入。
 PROJECT_LEVEL_STAGES = frozenset({"signals"})
 
-# 键顺序跟 pipeline.STAGES 一致。events 按输入摘要复用，无独立配置切片。
+# 键顺序跟 pipeline.CLI_STAGES 一致。events 按输入摘要复用，无独立配置切片。
 STAGE_FIELDS: dict[str, tuple[str, ...]] = {
     "ingest": ("locale", "ingest", "credits", "asr", "ocr", "glossary", "show", EPISODE),
     # 翻译只读取术语表、provider 构造参数；对白轨是它的上游数据输入。

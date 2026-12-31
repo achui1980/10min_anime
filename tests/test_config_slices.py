@@ -21,7 +21,7 @@ from tenmin.config_slices import (
     write_slice,
     write_slices,
 )
-from tenmin.pipeline import STAGES
+from tenmin.pipeline import STAGES, resolve_stages
 
 
 def test_multiround_default_slice_bytes_preserve_current_baseline(tmp_path):
@@ -75,7 +75,7 @@ def _covered(entry: str) -> set[str]:
 
 
 def test_the_stage_table_covers_exactly_the_pipeline_stages():
-    assert list(STAGE_FIELDS) == STAGES
+    assert list(STAGE_FIELDS) == resolve_stages(include_events=True)
 
 
 def test_events_use_content_identity_instead_of_a_config_slice(tmp_path):
@@ -422,7 +422,7 @@ def test_write_slices_writes_one_file_per_stage_and_episode(tmp_path):
     cfg = _cfg(tmp_path)
     write_slices(cfg, cfg.episodes)
     names = sorted(p.name for p in (tmp_path / ".config").iterdir())
-    expected = ["signals.json", *(f"E02.{s}.json" for s in STAGES if s not in {"signals", "events"})]
+    expected = ["signals.json", *(f"E02.{s}.json" for s in STAGES if s != "signals")]
     assert names == sorted(expected)
 
 

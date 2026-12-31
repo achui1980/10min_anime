@@ -136,6 +136,9 @@ def test_events_selection(project):
     assert not events_enabled(project)
     assert not events_enabled(project, from_stage="signals")
     assert not events_enabled(project, only=["script"])
+    assert not events_enabled(project, only=["script"], from_stage="events")
+    assert not events_enabled(project, only=[], from_stage="events")
+    assert not events_enabled(project, only=STAGES)
     assert events_enabled(project, only=["events", "script"])
     assert events_enabled(project, from_stage="events")
     project.events.enabled = True
@@ -143,12 +146,23 @@ def test_events_selection(project):
     assert events_enabled(project, from_stage="script")
 
 
+def test_events_are_opt_in_for_stage_enumeration():
+    from tenmin.pipeline import resolve_stages
+
+    assert resolve_stages() == STAGES
+    assert resolve_stages(only=STAGES) == STAGES
+    assert resolve_stages(from_stage="signals")[:2] == ["signals", "script"]
+    assert resolve_stages(include_events=True)[2:5] == ["signals", "events", "script"]
+    assert resolve_stages(from_stage="events")[:2] == ["events", "script"]
+    assert resolve_stages(only=["script"], from_stage="events") == ["script"]
+    assert resolve_stages(only=["script"], include_events=True) == ["script"]
+
+
 def test_stage_names():
     assert STAGES == [
         "ingest",
         "translate",
         "signals",
-        "events",
         "script",
         "docgen",
         "voice",
@@ -162,7 +176,6 @@ def test_stage_names():
 def test_stages_from_middle():
     assert stages_from("signals") == [
         "signals",
-        "events",
         "script",
         "docgen",
         "voice",

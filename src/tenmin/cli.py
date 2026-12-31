@@ -41,7 +41,7 @@ from tenmin.mask import MaskError, load_mask, normalize, save_mask
 from tenmin.mask_apply import apply_mask, load_spec
 from tenmin.models import DialogueTrack, SignalReport
 from tenmin.pipeline import (
-    STAGES,
+    CLI_STAGES,
     Paths,
     _find_episode,
     events_enabled,
@@ -267,7 +267,7 @@ def run(
     slug: str,
     work_dir: Path = WORK_DIR_OPTION,
     from_stage: str = typer.Option(
-        "ingest", "--from", help=f"从哪个阶段开始，可选：{', '.join(STAGES)}"
+        "ingest", "--from", help=f"从哪个阶段开始，可选：{', '.join(CLI_STAGES)}"
     ),
     only: list[str] | None = ONLY_OPTION,
     force: bool = typer.Option(False, "--force", help="忽略 mtime 和检查缓存，强制重跑"),
@@ -309,7 +309,7 @@ def run(
 
     only_stages = _parse_only(only)
     try:
-        stages = resolve_stages(from_stage=from_stage, only=only_stages)
+        stages = resolve_stages(from_stage=from_stage, only=only_stages, include_events=True)
     except ValueError as error:
         typer.secho(str(error), fg="red", err=True)
         raise typer.Exit(code=2) from error
