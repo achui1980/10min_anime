@@ -184,7 +184,11 @@ def _join(left: _Piece, right: _Piece, limits: _Limits) -> _Piece | None:
         fixed = b.source_start - a.duration
     targets = left.targets + right.targets
     if not targets:
-        return None
+        # 只消除同速连续原画面的冗余切点，不重新授权或移动原片。
+        if any(abs(s.duration - (s.timeline_end - s.timeline_start)) > _EPS for s in (a, b)):
+            return None
+        segment = a.model_copy(update={'timeline_end': b.timeline_end, 'source_end': b.source_end})
+        return _Piece(segment, fixed=True, original=left.original or a)
     return limits.fit(a.timeline_start, b.timeline_end, targets, fixed=fixed)
 
 
@@ -270,14 +274,34 @@ def _spans(segments: list[TimelineSegment]) -> list[tuple[str, float, float]]:
     return spans
 
 
+def _hold_runs(
+    segments: list[TimelineSegment], start: float, end: float,
+) -> list[tuple[float, float]]:
+    """按播放顺序比较留白；连续原画面少一个切点不改变覆盖。"""
+    runs = []
+    for a, b in source_intervals(segments, start, end):
+        if runs and abs(runs[-1][1] - a) <= _EPS:
+            runs[-1] = (runs[-1][0], b)
+        else:
+            runs.append((a, b))
+    return runs
+
+
 def _preserved(base: Timeline, segments: list[TimelineSegment]) -> bool:
     if _spans(base.segments) != _spans(segments):
         return False
     for sequence in (base.segments, segments):
         if any(a.timeline_end != b.timeline_start for a, b in pairwise(sequence)):
             return False
-    return all(source_intervals(segments, h.start, h.end) ==
-               source_intervals(base.segments, h.start, h.end) for h in base.hold_windows)
+    for h in base.hold_windows:
+        before = _hold_runs(base.segments, h.start, h.end)
+        after = _hold_runs(segments, h.start, h.end)
+        if len(before) != len(after) or any(
+            abs(a - c) > _EPS or abs(b - d) > _EPS
+            for (a, b), (c, d) in zip(before, after, strict=True)
+        ):
+            return False
+    return True
 
 
 def _unchanged(base: Timeline, piece: _Piece) -> bool:
@@ -313,7 +337,8 @@ def apply_alignment(
         pieces = _overlay(timeline.segments, targets, limits)
         rejected = _merge_short(pieces, limits)
         reason = '太短' if rejected else '冲突'
-        rejected = rejected or _resolve(pieces, limits)
+        # 合并窗口内较早的句子单独重算仍可能成立，每轮只撤销最后一句。
+        rejected = (rejected or _resolve(pieces, limits))[-1:]
         if not rejected:
             # 移窗有时恰好回到原映射。去掉无意义的切点后再查一次邻段。
             rejected = tuple(t for p in pieces if p.targets and _unchanged(timeline, p)

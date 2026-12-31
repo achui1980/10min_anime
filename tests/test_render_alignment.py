@@ -201,3 +201,28 @@ def test_off_grid_hold_must_not_be_shortened_by_rounding():
     t.hold_windows = [HoldWindow(episode=1, beat_id='a', hold_index=0, quote='来',
                                  start=2.03, end=4.03, source_start=10, source_end=11)]
     assert run(t, [6])[0] is t
+
+
+def test_conflicting_merged_window_retries_earlier_binding_alone():
+    t = base([seg(0, 2, 0), seg(2, 5, 11.6)], [(0, 2), (2, 2.5)])
+    new, msg = run(t, [10.9, 12.25])
+    assert new.segments == [seg(0, 2, 9.6), t.segments[1]]
+    assert '采用 1' in msg and '冲突 1' in msg
+
+
+@pytest.mark.parametrize('hold', [False, True])
+def test_short_remnant_consolidates_with_continuous_base(hold):
+    t = base([seg(0, 2, 0), seg(2, 5, 2)], [(2.5, 5)])
+    if hold:
+        t.hold_windows = [HoldWindow(episode=1, beat_id='a', hold_index=0, quote='来',
+                                     start=1, end=2.25, source_start=1, source_end=2.25)]
+    new, msg = run(t, [31.25])
+    assert new.segments == [seg(0, 2.5, 0), seg(2.5, 5, 30)]
+    assert '采用 1' in msg
+    assert source_intervals(new.segments, 1, 2.25) == [(1, 2.25)]
+
+
+@pytest.mark.parametrize(('source', 'beat'), [(3, 'a'), (2, 'b')])
+def test_fixed_remnant_cannot_merge_across_jump_or_beat(source, beat):
+    t = base([seg(0, 2, 0), seg(2, 5, source, beat)], [(2.5, 5)])
+    assert run(t, [31.25])[0] is t
