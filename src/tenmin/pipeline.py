@@ -2516,6 +2516,10 @@ async def run_pipeline(
             and is_fresh('script', number, [paths.script(number)], _script_inputs(paths, number))
         )
 
+    # 事件准备后才知道是否需要写稿。预取集的开始通知留到纵向循环走到该集。
+    prefetched_scripts: set[int] = set()
+    current_script: int | None = None
+
     async def write_episode(number: int) -> tuple[Script | None, list[str]]:
         prepared = None
         if enabled:
@@ -2526,6 +2530,10 @@ async def run_pipeline(
                 raise FileNotFoundError(f'缺少信号产物 {signals}，请先跑 signals 阶段')
             if script_fresh(number, prepared.event_digest):
                 return None, prepared.warnings
+            if number == current_script:
+                reporter.stage_start('script')
+            else:
+                prefetched_scripts.add(number)
         return await run_script(
             cfg, provider, episode=number, reporter=_EpisodeLabelledReporter(reporter, number),
             character_graph=character_graph,
@@ -2615,13 +2623,15 @@ async def run_pipeline(
 
             if "script" in wanted:
                 _launch_scripts(position + script_window)
+                current_script = number
                 task = script_tasks[number]
                 if task is None:
                     reporter.stage_skip("script")
                 else:
-                    reporter.stage_start("script")
+                    if not enabled or number in prefetched_scripts:
+                        reporter.stage_start("script")
                     try:
-                        _, stage_warnings = await task
+                        script, stage_warnings = await task
                     except ScriptValidationError as error:
                         if episode is not None:
                             raise
@@ -2633,7 +2643,10 @@ async def run_pipeline(
                         )
                         continue
                     warnings.extend(stage_warnings)
-                    reporter.stage_done("script")
+                    if enabled and script is None:
+                        reporter.stage_skip("script")
+                    else:
+                        reporter.stage_done("script")
 
             if "docgen" in wanted:
                 outputs = [paths.table(number), paths.narration(number)]

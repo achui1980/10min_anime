@@ -255,6 +255,8 @@ CLI 阶段顺序：`ingest → translate → signals → events → script → d
 
 想先看本集有哪些转折、线索或情感高潮，可以单独提取候选事件。需要已有对白轨（缺少时先跑 `--only ingest`），无需 signals 或旧稿。提取复用主 `llm`，缓存未命中时通常每集多一次模型调用。
 
+`--only events` 不写稿，也不做稿件事实审查。绑定了 `animeko_subject` 的项目会复用人物图谱。图谱缓存未命中且有可用角色简介时，系统还会调用 `llm.factual_reviewer` 配置的模型提取人物身份（未单独配置时使用主模型），即使关闭了稿件事实审查也会执行。
+
 ```bash
 uv run tenmin run saijo --episode 2 --only events
 ```

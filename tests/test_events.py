@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 
 import pytest
@@ -51,6 +52,32 @@ async def test_positions_and_cache(args):
     assert hit.cached and hit.events == result.events
     assert len(provider.calls) == 1
     assert [u.round for u in args['usage']] == ['events']
+
+
+async def test_render_key_idx_instead_of_first_evidence_idx(args):
+    args['track'].lines[2].idx = 91
+    result = await prepare_events(provider=FakeProvider([{'events': [candidate()]}]), **args)
+    block = format_events(result.events, args['track'])
+    assert '关键台词 idx=91 ' in block and '「只是抽签。」' in block
+
+
+async def test_rebind_evidence_even_with_matching_checksum(args):
+    provider = FakeProvider([{'events': [candidate()]}] * 2)
+    first = await prepare_events(provider=provider, **args)
+    path = args['path']
+    data = json.loads(path.read_text())
+
+    def checksum():
+        payload = json.dumps(data['events'], sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    assert checksum() == data['events_sha256']
+    data['events'][0]['evidence'][0]['text'] = '伪造'
+    data['events_sha256'] = checksum()
+    path.write_text(json.dumps(data))
+    refreshed = await prepare_events(provider=provider, **args)
+    assert not refreshed.cached and refreshed.events == first.events
+    assert len(provider.calls) == 2
 
 
 async def test_no_dialogue(args):

@@ -9,7 +9,7 @@ from tenmin.config import load_project
 from tenmin.models import DialogueLine, DialogueTrack, SignalReport
 from tenmin.pipeline import Paths, run_pipeline, run_script
 from tenmin.script.events import EventError
-from tests.fakes import FakeProvider
+from tests.fakes import FakeProvider, FakeReporter
 from tests.test_pipeline import fake_script_response
 
 
@@ -59,6 +59,57 @@ def test_cli_events_persist_and_rerank_without_signals(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli.app, [*args, '--force'])
     assert result.exit_code == 1 and '无效' in result.output
     assert not paths.script(2).exists()
+
+
+async def test_fresh_script_skips_after_event_preparation_and_keeps_warnings(tmp_path):
+    cfg, p = project(tmp_path, (1, 2))
+    cfg.events.enabled = True
+    cfg.llm.script_concurrency = 2
+    main = FakeProvider([REPLY, fake_script_response(1), REPLY, fake_script_response(2)])
+    reporter = FakeReporter()
+
+    async def run():
+        reporter.calls.clear()
+        warnings = await run_pipeline(cfg, main, only=['script'], reporter=reporter)
+        stages = [c[0] for c in reporter.calls if c[0].startswith('stage_') and c[1] == 'script']
+        return stages, warnings
+
+    stages, _ = await run()
+    assert stages == ['stage_start', 'stage_done'] * 2
+    p.events_overrides(2).write_text('{"unknown":{"score":1}}')
+    stages, warnings = await run()
+    assert any('未知事件 ID unknown' in w for w in warnings)
+    assert stages == ['stage_skip'] * 2
+    assert len(main.calls) == 4
+
+
+@pytest.mark.parametrize('review_enabled', [True, False])
+async def test_events_only_uses_reviewer_for_graph_roles_once(tmp_path, monkeypatch, review_enabled):
+    from tenmin.character_graph import service
+    from tenmin.character_graph.cache import save_sources
+    from tenmin.character_graph.normalize import RoleProposal
+    from tenmin.config import ReviewerConfig
+    from tests.character_graph_fakes import sample_sources
+
+    cfg, p = project(tmp_path)
+    sources = sample_sources()
+    cfg.animeko_subject = sources.subject_id
+    cfg.llm.factual_review_enabled = review_enabled
+    cfg.llm.factual_reviewer = ReviewerConfig(model='independent')
+    save_sources(p.root / 'meta' / f'character-graph-{sources.subject_id}.sources.json', sources)
+    monkeypatch.setattr(service, '_make_client', lambda: pytest.fail('unexpected fetch'))
+    roles = FakeProvider([RoleProposal()])
+
+    def make_provider(config, *, reviewer):
+        assert reviewer and config.model == 'independent'
+        return roles, False
+
+    monkeypatch.setattr(service, '_make_provider', make_provider)
+    main = FakeProvider([REPLY])
+    for _ in range(2):
+        await run_pipeline(cfg, main, only=['events'], reviewer=FakeProvider([]))
+    assert [call['schema'] for call in roles.calls] == [RoleProposal]
+    assert len(main.calls) == 1 and p.events(2).exists() and not p.script(2).exists()
 
 
 @pytest.mark.asyncio
