@@ -145,7 +145,8 @@ def _overlay(base: list[TimelineSegment], targets: list[_Target], limits: _Limit
     pieces = []
     for t in targets:
         piece = limits.fit(t.start, t.end, (t,))
-        assert piece is not None
+        if piece is None:
+            raise RuntimeError(f'逐句绑定：已验证的候选窗口 [{t.start}, {t.end}) 无法重建')
         pieces.append(piece)
     index = 0
     for s in base:
