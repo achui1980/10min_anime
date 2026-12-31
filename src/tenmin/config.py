@@ -701,6 +701,11 @@ class OcrConfig(StrictModel):
     asr_assist: bool = False
 
 
+class AlignmentConfig(StrictModel):
+    enabled: bool = False
+    max_backtrack_seconds: float = Field(default=5.0, ge=0, allow_inf_nan=False)
+
+
 class EventsConfig(StrictModel):
     """写稿前使用主模型提取本集高能事件。"""
 
@@ -746,6 +751,7 @@ class ProjectConfig(StrictModel):
     content_check: ContentCheckConfig = Field(default_factory=ContentCheckConfig)
     speaker_labels: SpeakerLabelConfig = Field(default_factory=SpeakerLabelConfig)
     events: EventsConfig = Field(default_factory=EventsConfig)
+    alignment: AlignmentConfig = Field(default_factory=AlignmentConfig)
 
     _root: Path = PrivateAttr(default=Path("."))
 

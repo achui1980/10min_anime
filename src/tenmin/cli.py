@@ -52,6 +52,7 @@ from tenmin.pipeline import (
 from tenmin.render.ffmpeg import FFmpegError
 from tenmin.render.tts import TTSError, build_tts_engine
 from tenmin.rich_progress import RichProgressReporter
+from tenmin.script.alignment import AlignmentError
 from tenmin.script.llm import LLMError, build_provider
 from tenmin.script.validate import ScriptValidationError
 from tenmin.timecode import format_timestamp
@@ -94,6 +95,7 @@ PIPELINE_ERRORS = (
     ScriptValidationError,
     httpx.HTTPError,
     LLMError,
+    AlignmentError,
     TTSError,
 )
 
@@ -277,7 +279,7 @@ def run(
     srt: Path | None = SRT_OPTION,
     video: Path | None = VIDEO_OPTION,
 ) -> None:
-    """跑流水线：ingest→translate→signals→events→script→docgen→voice→timeline→audio→render→check。"""
+    """跑流水线：ingest→translate→signals→events→script→docgen→voice→alignment→timeline→audio→render→check。"""
     project_file = _project_file(work_dir, slug)
 
     # 三条规则（原来是「--srt 与 --video 必须一起传」那一条对称的规则）：
@@ -359,8 +361,8 @@ def run(
     for warning in warnings:
         typer.secho(f"[warn] {warning}", fg="yellow")
 
-    if stages == ["events"]:
-        return  # 流水线已展示本次清单，不列出磁盘上的旧稿和成片。
+    if stages in (["events"], ["alignment"]):
+        return  # 独立提取不列出磁盘上的旧稿和成片。
 
     explicit_check = (only_stages is not None and "check" in only_stages) or (
         only_stages is None and from_stage == "check"

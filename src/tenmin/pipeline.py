@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.util import load_yaml_guess_indent
@@ -44,6 +45,7 @@ from tenmin.models import (
     VoiceTrack,
 )
 from tenmin.progress import NullProgressReporter, ProgressReporter
+from tenmin.render.alignment import apply_alignment
 from tenmin.render.audio import mix_audio
 from tenmin.render.ffmpeg import (
     FFmpegBinaryError,
@@ -56,7 +58,9 @@ from tenmin.render.subtitles import check_cue_legibility, render_ass
 from tenmin.render.timeline import build_timeline, detect_voice_pauses, sentence_cues
 from tenmin.render.tts import TTSEngine, synthesize_track
 from tenmin.render.video import render_video
-from tenmin.script import speakers
+from tenmin.script import llm, speakers
+from tenmin.script.alignment import AlignmentError, Bindings, CueRef
+from tenmin.script.alignment_cache import prepare_alignment
 from tenmin.script.event_cache import prepare_events
 from tenmin.script.events import EventError, format_events
 from tenmin.script.factual_models import PersistedReviewReport, ReviewRun
@@ -94,12 +98,14 @@ CLI_STAGES = [
     "script",
     "docgen",
     "voice",
+    "alignment",
     "timeline",
     "audio",
     "render",
     "check",
 ]
-STAGES = [stage for stage in CLI_STAGES if stage != "events"]
+_OPTIONAL_STAGES = {"events", "alignment"}
+STAGES = [stage for stage in CLI_STAGES if stage not in _OPTIONAL_STAGES]
 
 
 def episode_stem(episode: int) -> str:
@@ -164,6 +170,9 @@ _ARTIFACTS: dict[str, tuple[str, str]] = {
     "zh_usage": ("zh", ".usage.json"),
     "voice_dir": ("04_voice", ""),
     "voice": ("04_voice", ".voice.json"),
+    "alignment": ("04_voice", ".alignment.json"),
+    "alignment_usage": ("04_voice", ".alignment.usage.json"),
+    "alignment_overrides": ("04_voice", ".alignment.overrides.json"),
     "timeline": ("05_timeline", ".timeline.json"),
     "subtitles": ("05_timeline", ".ass"),
     "mixed_audio": ("06_audio", ".mixed.m4a"),
@@ -296,6 +305,15 @@ class Paths:
     def voice(self, episode: int) -> Path:
         return self._artifact("voice", episode)
 
+    def alignment(self, episode: int) -> Path:
+        return self._artifact("alignment", episode)
+
+    def alignment_usage(self, episode: int) -> Path:
+        return self._artifact("alignment_usage", episode)
+
+    def alignment_overrides(self, episode: int) -> Path:
+        return self._artifact("alignment_overrides", episode)
+
     def timeline(self, episode: int) -> Path:
         return self._artifact("timeline", episode)
 
@@ -325,7 +343,7 @@ class Paths:
 
 
 def stages_from(stage: str, *, include_events: bool = False) -> list[str]:
-    stages = CLI_STAGES if include_events or stage == "events" else STAGES
+    stages = CLI_STAGES if include_events or stage in _OPTIONAL_STAGES else STAGES
     if stage not in stages:
         raise ValueError(f"未知阶段 {stage!r}，可选：{', '.join(stages)}")
     return stages[stages.index(stage) :]
@@ -342,7 +360,7 @@ def events_enabled(
 def resolve_stages(
     *, from_stage: str = "ingest", only: Sequence[str] | None = None, include_events: bool = False
 ) -> list[str]:
-    """按流水线顺序解析阶段。默认保留旧视图，显式选择 events 或 include_events 时展开。
+    """按流水线顺序解析阶段。默认保留旧视图，显式选可选阶段或 include_events 时展开 CLI 表。
 
     CLI 与 run_pipeline 共用这一份实现。原先两边各算一遍（cli.py 算出来只为校验，
     再把 only/from_stage 原样传给 run_pipeline 让它重算），两份逻辑随时会分叉。
@@ -352,7 +370,7 @@ def resolve_stages(
     这个语义是刻意保留的既有行为。
     """
     if only is not None:
-        stages = CLI_STAGES if include_events or "events" in only else STAGES
+        stages = CLI_STAGES if include_events or _OPTIONAL_STAGES.intersection(only) else STAGES
         unknown = [stage for stage in only if stage not in stages]
         if unknown:
             raise ValueError(f"未知阶段 {unknown[0]!r}，可选：{', '.join(stages)}")
@@ -954,9 +972,10 @@ def _consumption(paths: Paths, episode: int) -> Path:
     return paths.root / '.config' / f'E{episode:02d}.script-events.sha256'
 
 
-def _events_match(paths: Paths, episode: int, digest: str | None) -> bool:
+def _consumption_matches(marker: Path, digest: str | None) -> bool:
+    """无标记只匹配关闭状态；空标记表示发布中断，任何状态都需重跑。"""
     try:
-        previous = _consumption(paths, episode).read_bytes()
+        previous = marker.read_bytes()
     except FileNotFoundError:
         return digest is None
     return digest is not None and previous == digest.encode()
@@ -1991,12 +2010,104 @@ async def run_voice(
     return track, warnings
 
 
+def _voice_pauses(
+    cfg: ProjectConfig, episode: int, track: VoiceTrack,
+) -> dict[int, list[tuple[float, float]]]:
+    paths = Paths(cfg.root)
+    pause_evidence: dict[int, list[tuple[float, float]]] = {}
+    for chunk in track.chunks:
+        pause_evidence[id(chunk)] = []
+        # 无证据时能拆出的 cue 比“已核验但无停顿”多，才需要分析音轨。
+        if len(sentence_cues(chunk, 0.0, cfg=cfg.render)) == len(
+            sentence_cues(chunk, 0.0, cfg=cfg.render, pauses=[])
+        ):
+            continue
+        audio = paths.voice_dir(episode) / chunk.path
+        try:
+            if audio.is_file():
+                pause_evidence[id(chunk)] = detect_voice_pauses(
+                    audio, ffmpeg=cfg.render.ffmpeg_path
+                )
+        except (FFmpegError, OSError, ValueError):
+            pass  # 缺失/损坏的缓存保留原句；check_cue_legibility 会提示改稿
+    return pause_evidence
+
+
+@dataclass
+class _PreparedAlignment:
+    # 停顿证据按对象身份索引，绑定与基础时间轴必须共用同一批 chunk。
+    script: Script
+    voice: VoiceTrack
+    dialogue: DialogueTrack
+    pauses: dict[int, list[tuple[float, float]]]
+    cues: list[CueRef]
+    bindings: Bindings
+    digest: str
+
+
+async def _prepare_episode_alignment(
+    cfg: ProjectConfig, episode: int, voice: VoiceTrack, warnings: list[str], *,
+    explicit: bool, force: bool,
+) -> _PreparedAlignment:
+    paths = Paths(cfg.root)
+    script = _load_script(cfg, episode)
+    dialogue = _load_dialogue(cfg, episode)
+    if script.episodes != [episode] or any(
+        clip.episode != episode for beat in script.beats for clip in beat.clips
+    ):
+        raise ValueError(f"{paths.script(episode)} 剧本或片段集号与目标集 {episode} 不一致")
+    for path, actual in [
+        (paths.voice(episode), voice.episode),
+        (paths.dialogue(episode), dialogue.episode),
+    ]:
+        if actual != episode:
+            raise ValueError(f"{path} 集号 {actual} 与目标集 {episode} 不一致")
+
+    evidence = _voice_pauses(cfg, episode, voice)
+    cues: list[CueRef] = []
+    for position, chunk in enumerate(voice.chunks, 1):
+        pauses = evidence[id(chunk)]
+        sentences = sentence_cues(chunk, 0.0, cfg=cfg.render, pauses=pauses)
+        for ordinal, cue in enumerate(sentences, 1):
+            cues.append(CueRef(len(cues) + 1, position, ordinal, cue.text))
+    try:
+        result = await prepare_alignment(
+            cues=cues, track=dialogue, llm=cfg.llm, cache_path=paths.alignment(episode),
+            overrides_path=paths.alignment_overrides(episode),
+            usage_path=paths.alignment_usage(episode),
+            provider_factory=lambda: llm.build_provider(cfg.llm, Settings()),
+            force=force and explicit,
+        )
+    except (AlignmentError, LLMError, httpx.HTTPError) as error:
+        if explicit:
+            raise
+        warnings.append(f"E{episode:02d} 逐句绑定失败，使用原时间轴：{error}")
+        return _PreparedAlignment(script, voice, dialogue, evidence, cues, {}, 'fallback')
+
+    warnings.extend(result.warnings)
+    # 机器摘要不含人工替换和模型重算的输出。按实际消费的内容决定重剪。
+    payload = {
+        'input': result.digest,
+        'bindings': {i: [part.model_dump() for part in parts]
+                     for i, parts in result.bindings.items()},
+        'min_clip_seconds': cfg.validate_script.min_clip_seconds,
+        'max_backtrack_seconds': cfg.alignment.max_backtrack_seconds,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    return _PreparedAlignment(script, voice, dialogue, evidence, cues, result.bindings, digest)
+
+
+def _alignment_marker(paths: Paths, episode: int) -> Path:
+    return paths.root / '.config' / f'E{episode:02d}.timeline-alignment.sha256'
+
+
 def run_timeline(
     cfg: ProjectConfig,
     episode: int,
     *,
     source_duration: float | None = None,
     frame_rate: float | None = None,
+    alignment: _PreparedAlignment | None = None,
 ) -> tuple[Timeline, list[str]]:
     """重算时间轴并落盘 timeline.json + ASS 字幕。
 
@@ -2029,9 +2140,9 @@ def run_timeline(
     """
     paths = Paths(cfg.root)
     episode_cfg = _find_episode(cfg, episode)
-    script = _load_script(cfg, episode)
-    track = _load_voice(cfg, episode)
-    dialogue = _load_dialogue(cfg, episode)
+    script = alignment.script if alignment else _load_script(cfg, episode)
+    track = alignment.voice if alignment else _load_voice(cfg, episode)
+    dialogue = alignment.dialogue if alignment else _load_dialogue(cfg, episode)
     if dialogue.episode != episode:
         raise ValueError(f"对白轨集号 {dialogue.episode} 与目标集 {episode} 不一致")
     if source_duration is None:
@@ -2039,27 +2150,18 @@ def run_timeline(
         source_duration = probe_duration(video, ffprobe=cfg.render.ffprobe_path)
         if frame_rate is None:
             frame_rate = probe_frame_rate(video, ffprobe=cfg.render.ffprobe_path)
-    # 无新软拆候选时不探配音；有候选则每个 chunk 至多分析一次，失败只放弃软拆。
-    pause_evidence: dict[int, list[tuple[float, float]]] = {}
-    for chunk in track.chunks:
-        pause_evidence[id(chunk)] = []
-        # 无证据时能拆出的 cue 比“已核验但无停顿”多，才需要分析音轨。
-        if len(sentence_cues(chunk, 0.0, cfg=cfg.render)) == len(
-            sentence_cues(chunk, 0.0, cfg=cfg.render, pauses=[])
-        ):
-            continue
-        audio = paths.voice_dir(episode) / chunk.path
-        try:
-            if audio.is_file():
-                pause_evidence[id(chunk)] = detect_voice_pauses(
-                    audio, ffmpeg=cfg.render.ffmpeg_path
-                )
-        except (FFmpegError, OSError, ValueError):
-            pass  # 缺失/损坏的缓存保留原句；check_cue_legibility 会提示改稿
+    pause_evidence = alignment.pauses if alignment else _voice_pauses(cfg, episode, track)
     timeline, warnings = build_timeline(
         script, track, source_duration, dialogue=dialogue, frame_rate=frame_rate,
         cfg=cfg.render, pause_evidence=pause_evidence,
     )
+    if alignment and alignment.bindings:
+        timeline, summary = apply_alignment(
+            timeline, alignment.cues, alignment.bindings, dialogue,
+            source_duration=source_duration, min_clip_seconds=cfg.validate_script.min_clip_seconds,
+            max_backtrack_seconds=cfg.alignment.max_backtrack_seconds,
+        )
+        warnings.extend(summary)
     # 可读性检查住在 render/subtitles.py 的 check_cue_legibility —— 只有它知道字号与画布宽度算出来
     # 的行数。接在这里而不是 build_timeline 里：render/timeline.py 压根不认识字体，而
     # 这个函数手上同时有 cfg.render 与 warnings。
@@ -2073,6 +2175,11 @@ def run_timeline(
             max_chars=cfg.render.subtitle_soft_max_chars,
         )
     )
+    marker = _alignment_marker(paths, episode)
+    # 关闭绑定时也可能只写完 JSON 就中断；空标记不能与未启用过的项目混淆。
+    publishing_alignment = alignment is not None or marker.exists()
+    if publishing_alignment:
+        config_slices.invalidate_stamp(marker)
     _write_json(paths.timeline(episode), timeline.model_dump_json(indent=2))
     _write_text(
         paths.subtitles(episode),
@@ -2084,6 +2191,10 @@ def run_timeline(
             height=cfg.render.height,
         ),
     )
+    if alignment:
+        atomic.write_text(marker, alignment.digest)
+    elif publishing_alignment:
+        marker.unlink(missing_ok=True)
     return timeline, warnings
 
 
@@ -2330,6 +2441,8 @@ async def run_pipeline(
     wanted = resolve_stages(from_stage=from_stage, only=only, include_events=enabled)
     if not wanted:
         return []
+    explicit_alignment = 'alignment' in only if only is not None else from_stage == 'alignment'
+    align = explicit_alignment or (cfg.alignment.enabled and 'timeline' in wanted)
     explicit_check = (
         (only is not None and "check" in only)
         or (only is None and from_stage == "check")
@@ -2512,7 +2625,7 @@ async def run_pipeline(
 
     def script_fresh(number: int, digest: str | None) -> bool:
         return (
-            not force and _events_match(paths, number, digest)
+            not force and _consumption_matches(_consumption(paths, number), digest)
             and is_fresh('script', number, [paths.script(number)], _script_inputs(paths, number))
         )
 
@@ -2679,8 +2792,8 @@ async def run_pipeline(
                 else:
                     reporter.stage_skip("voice")
 
-            if "timeline" in wanted:
-                outputs = [paths.timeline(number), paths.subtitles(number)]
+            alignment = None
+            if align or "timeline" in wanted:
                 track = _load_voice(cfg, number)
                 # _is_fresh 刻意忽略不存在的输入；此处的 MP3 却是 voice.json 明确引用的
                 # 必需素材。缺失时既不能沿用旧字幕，也不能假装重新验证过切点。
@@ -2691,10 +2804,25 @@ async def run_pipeline(
                             f"第 {number} 集 voice.json 引用的配音文件不存在：{audio}。"
                             "请恢复缓存，或重跑 voice 阶段后再跑 timeline。"
                         )
+                if align:
+                    reporter.stage_start('alignment')
+                    alignment = await _prepare_episode_alignment(
+                        cfg, number, track, warnings, explicit=explicit_alignment, force=force,
+                    )
+                    reporter.stage_done('alignment')
+
+            if "timeline" in wanted:
+                outputs = [paths.timeline(number), paths.subtitles(number)]
                 inputs = _timeline_inputs(paths, number, track, video_inputs)
-                if force or not is_fresh("timeline", number, outputs, inputs):
+                consumed = _consumption_matches(
+                    _alignment_marker(paths, number), alignment.digest if alignment else None,
+                )
+                if force or not consumed or not is_fresh("timeline", number, outputs, inputs):
                     reporter.stage_start("timeline")
-                    _, stage_warnings = run_timeline(cfg, episode=number)
+                    if alignment is None:
+                        _, stage_warnings = run_timeline(cfg, episode=number)
+                    else:
+                        _, stage_warnings = run_timeline(cfg, episode=number, alignment=alignment)
                     warnings.extend(stage_warnings)
                     reporter.stage_done("timeline")
                 else:

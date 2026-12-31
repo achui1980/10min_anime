@@ -92,6 +92,7 @@ def test_init_template_carries_content_check_defaults(work):
     data = yaml.safe_load((work / "saijo" / "project.yaml").read_text(encoding="utf-8"))
     assert data["content_check"] == DEFAULT_CONTENT_CHECK.model_dump(mode="json")
     assert data["events"] == {"enabled": False}
+    assert data["alignment"] == {"enabled": False, "max_backtrack_seconds": 5}
 
 
 def test_init_refuses_to_clobber(work):
@@ -198,6 +199,7 @@ def test_run_lists_events_in_help_and_stage_choices(tmp_path):
     help_result = runner.invoke(app, ["run", "--help"])
     assert help_result.exit_code == 0, out(help_result)
     assert "events" in out(help_result)
+    assert "alignment" in out(help_result)
     result = runner.invoke(app, ["run", "akujo2", "--work-dir", str(tmp_path), "--only", "bad"])
     assert result.exit_code == 2
     assert "signals, events, script" in out(result)

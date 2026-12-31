@@ -94,6 +94,16 @@ def test_every_config_leaf_is_mapped_or_excluded():
     assert _leaves() - mapped - EXCLUDED == set()
 
 
+def test_alignment_is_accounted_for_by_consumption_not_stage_slices(tmp_path):
+    cfg = _cfg(tmp_path)
+    before = _payloads(cfg)
+    assert before['alignment'] == '{}\n'
+    assert 'alignment' not in before['timeline']
+    cfg.alignment.enabled = True
+    cfg.alignment.max_backtrack_seconds = 0
+    assert _payloads(cfg) == before
+
+
 def test_the_tables_only_name_real_fields():
     leaves = _leaves()
     assert EXCLUDED <= leaves
